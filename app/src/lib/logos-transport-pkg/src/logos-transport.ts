@@ -52,7 +52,6 @@ export function shardFor(contentTopic: string, count = 8): number {
 // cluster-2 config and never meshes — "existing connections persist, new ones fail".
 // logos.test stays on cluster 2, which keeps qaku's shard math valid (sha256("qaku"+"1")
 // % 8 = shard 0). Preset + entryNodes must stay in lockstep with qaku_core (C++ desktop).
-const FLEET_PRESET = "logos.test";
 
 // Kernel operating mode. "Edge" = client-only (filter-subscribe + lightpush-publish, no
 // shard relay, no discovery): lighter on battery/data and works on mobile AND WiFi — the
@@ -65,12 +64,12 @@ export function setNodeMode(m: NodeMode) { NODE_MODE = m === "Edge" ? "Edge" : "
 export function getNodeMode(): NodeMode { return NODE_MODE; }
 
 export const ENTRY_NODES: string[] = [
-  "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmQ9X2xDfPG3uL77V9piYDhjq14JhKCtcmNYsTMKNqrKCj",
-  "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmB8NYprrfQrgWVzsJtYWkfjsXbmJEGNMG6othXsQ53BwG",
-  "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF8WtwGPmeGHgYAX2277jHgy5cW9F7zsB8EqUjBZQAZQ3",
-  "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUuXhUW9bdJpzN1kfDziFiUZo4bszTk66cvr7uuyCHXR7",
-  "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmL3oU95jh1BZHozn3uNhx8HEneirgr8M1jEAapzXGDqRF",
-  "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAm28CoBZjpyxsanC8tQpbvZ7bZJnVYuB1EgFzb571qpWsV",
+  "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmN2cCRGr3UWnuvrguHWGPbey2KjCwiCRHE1ELYiPob9uH",
+  "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmPafWwkUdmfNmm9agyNaKhHPkwLKRJx2WzP4YxCtZpsGT",
+  "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF2zynDrd5N4C3feScpojZy7B7guRcqtVhvynTrmUWqcG",
+  "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmNaXL7SXLyAyqAPxpBDayVnD9R9S5AyMZUhoK6C2L5uEc",
+  "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmLMrXFsmuf8vB9hffn9DuKmjeY1uTsCjZwDrVyBtcBB45",
+  "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUZVardTBhqmmTK6wHUAm3SB66mEv5SdfoKwf2X77wTk9",
 ];
 const SETTLE_MS = 10000;         // KYM SETTLE_MS
 const FILTER_RENEW_MS = 60000;   // KYM FILTER_RENEW_MS
@@ -87,10 +86,14 @@ export type OnStatus = (s: string) => void;
 // Edge drops relay + discv5 (it neither serves the shard nor discovers peers); it publishes
 // via lightpush and receives via filter, leaning on the fleet's Core nodes. Core is the
 // proven RELAY config — no light-client fields (they make waku_new reject → offline).
+//
+// liblogosdelivery v0.41: the "logos.test" preset turns RLN and Mix on, and Mix needs an RLN plugin the
+// phone doesn't have just to start. So the network is spelled out with RLN off, exactly like loam_core's
+// nodeConfig() (the network doesn't require proofs yet).
 function buildConfig(): any {
-  return NODE_MODE === "Edge"
-    ? { mode: "Edge", preset: FLEET_PRESET, entryNodes: ENTRY_NODES, tcpPort: 0 }
-    : { mode: "Core", preset: FLEET_PRESET, relay: true, entryNodes: ENTRY_NODES, tcpPort: 0, discv5Discovery: true };
+  return { mode: NODE_MODE, preset: "", clusterId: 2, numShardsInNetwork: 8, maxMessageSize: "150KiB",
+    discv5Discovery: true, enableKadDiscovery: true, reliabilityEnabled: true,
+    tcpPort: 0, discv5UdpPort: 0, entryNodes: ENTRY_NODES };
 }
 
 // KYM payloadCandidates — verbatim. Passed into RealNode so its listener/store stay pure.

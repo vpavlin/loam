@@ -1,6 +1,6 @@
 # native/logosdelivery — the JNI bridge (supplied, not built here)
 
-**Source of the shipped `arm64-v8a/liblogosdelivery.so`:** https://github.com/vpavlin/logos-delivery/tree/loam/android-v0.38.1 (upstream `8ad99f10` v0.38.1 + the Android and SDS patches listed there; build recipe in its `WRITEUP.md`).
+**The shipped `arm64-v8a/liblogosdelivery.so` is logos-delivery v0.41.0** (from Loam 0.0.71; before that the v0.38.1 fork, https://github.com/vpavlin/logos-delivery/tree/loam/android-v0.38.1).
 
 This directory holds the prebuilt Logos delivery node + the hand-written JNI
 bridge that the Expo config plugin (`plugins/withLogosDelivery.js`) re-copies into
@@ -31,10 +31,15 @@ android/java/co/logos/qaku/
 
 ## The non-obvious rules (see logos-mobile-app + logos-reliable-channels)
 
-- **JNI wraps the stable high-level API:** `logosdelivery_create_node/start_node/
-  stop_node/destroy/subscribe/send/get_node_info/channel_create/channel_send/
-  channel_close/set_event_callback` + kernel `waku_store_query`. `waku_stop`/
-  `waku_destroy` are **not exported** — call `logosdelivery_stop_node`/`_destroy`.
+- **JNI wraps liblogosdelivery v0.41.0 (CBOR ABI):** every call takes a CBOR request
+  and replies asynchronously; the shim uses the generated `logosdelivery_ctx_*` helpers
+  (`jni/generated/`, encoded with the bundled `jni/tinycbor/`, built statically) and
+  waits on each reply so Kotlin still gets a synchronous `WakuResult`. Events use one
+  `logosdelivery_add_event_listener` per event name, all forwarded to the single
+  `logosMessage` stream. `logosdelivery_destroy` is synchronous. The pre-v0.41 libs,
+  headers and shim are in git history (Loam 0.0.70). Rebuild the shim with
+  `ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk`
+  and copy `libs/arm64-v8a/liblogos_messaging_jni.so` into `arm64-v8a/`.
 - **Cross-thread JVM attach:** the node calls the event callback from its own
   worker threads. Cache a global ref + method id in `JNI_OnLoad`; `AttachCurrentThread`
   once per thread with a `pthread_key` detach. **Attach unconditionally — never

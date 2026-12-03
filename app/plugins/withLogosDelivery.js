@@ -84,6 +84,9 @@ const withGson = (config) =>
 
 const withLegacyPackaging = (config) =>
   withGradleProperties(config, (cfg) => {
+    // liblogosdelivery v0.41 needs Android 11 (memfd_create): on older phones it wouldn't load.
+    cfg.modResults = cfg.modResults.filter((p) => !(p.type === "property" && p.key === "android.minSdkVersion"));
+    cfg.modResults.push({ type: "property", key: "android.minSdkVersion", value: "30" });
     cfg.modResults = cfg.modResults.filter((p) => !(p.type === "property" && p.key === "expo.useLegacyPackaging"));
     cfg.modResults.push({ type: "property", key: "expo.useLegacyPackaging", value: "true" });
     return cfg;
