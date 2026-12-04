@@ -19,7 +19,7 @@ const { withDangerousMod, withMainApplication, withAppBuildGradle, withGradlePro
 const fs = require("fs");
 const path = require("path");
 
-const LIBS = ["libc++_shared.so", "librln.so", "liblogosdelivery.so", "liblogos_messaging_jni.so"];
+const LIBS = ["libc++_shared.so", "librln.so", "libloamrln.so", "liblogosdelivery.so", "liblogos_messaging_jni.so"];
 
 function copyDir(src, dst) {
   if (!fs.existsSync(src)) return;

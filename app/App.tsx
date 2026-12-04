@@ -6,7 +6,7 @@ import * as Clipboard from "expo-clipboard";
 import { serviceBridgeAvailable, lists, approve, deny, revoke, setCache, setMainSign, hdNamespace, Client } from "./src/lib/service-bridge";
 import { IdentityCard } from "./src/components/IdentityCard";
 import { StorageCard } from "./src/components/StorageCard";
-import { getBootState, onBootState, uiAttached, setMeshForced, setTelemetrySecret, setTelemetryEnabled, dismissCrash, Mode } from "./src/lib/boot";
+import { getBootState, onBootState, uiAttached, setMeshForced, setTelemetrySecret, setTelemetryEnabled, dismissCrash, setRlnProofsSetting, Mode } from "./src/lib/boot";
 import * as transport from "./src/lib/logos-transport";
 
 // The device-wide shared delivery node runs ONE Loam node in a foreground service; other apps
@@ -33,7 +33,7 @@ export default function App() {
     return () => { off(); detach(); };
   }, []);
 
-  const { status, fg, net, ble, radio, crash, tele, meshForced, teleOn } = st;
+  const { status, fg, net, ble, radio, crash, tele, meshForced, teleOn, rln, rlnOn, rlnStarted } = st;
   const runningMode = st.nodeMode;   // the mode the node was started with
   const mode: Mode = picked ?? runningMode ?? "Core";
   const teleSecret = secretDraft ?? st.teleSecret;
@@ -87,6 +87,11 @@ export default function App() {
           `  del:  ${ble.del_t.join("  ") || "—"}`,
           `  drop: ${ble.drop_t.join("  ") || "—"}`,
           `  radio: ${radio || "—"}`,
+          rln && rln.installed
+            ? `[rln] identity:${rln.identity} proofs:${rln.proofs} errors:${rln.errors} exhausted:${rln.exhausted} init:${rln.initMs}ms` +
+              `\n  prove ms: median ${rln.medianMs ?? "-"}  p95 ${rln.p95Ms ?? "-"}  min ${rln.minMs ?? "-"}  max ${rln.maxMs}  mean ${rln.meanMs}  last ${rln.lastMs}  (last ${rln.window ?? 0})` +
+              `\n  epoch ${rln.epoch?.index}: used ${rln.epoch?.used}/${rln.rateLimit}  queueMax:${rln.queueMax}${rln.lastError ? "  lastError: " + rln.lastError : ""}`
+            : `[rln] ${rlnStarted ? "plugin not installed" : "off on this phone"}`,
         ].join("\n");
         try { await Clipboard.setStringAsync(dump); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* */ }
       }}>
@@ -94,6 +99,9 @@ export default function App() {
         <Text style={s.status}>{status}</Text>
         <Text style={s.copyHint}>{copied ? "  copied ✓" : "  ⧉ copy"}</Text>
       </TouchableOpacity>
+
+      <Text style={s.label}>SPAM PROTECTION (RLN)</Text>
+      <RlnCard rln={rln} on={rlnOn} started={rlnStarted} />
 
       <Text style={s.label}>IDENTITY</Text>
       <IdentityCard />
@@ -278,10 +286,57 @@ export default function App() {
 }
 
 // Loam design language — the warm "soil & sprout" palette from vpavlin.github.io/loam.
+// The phone's RLN: this window's use of the shared limit, and how long a proof takes here (ADR 0024).
+function mmss(sec: number) { const v = Math.max(0, Math.floor(sec || 0)); return `${Math.floor(v / 60)}:${String(v % 60).padStart(2, "0")}`; }
+function RlnCard({ rln, on, started }: { rln: any; on: boolean; started: boolean }) {
+  const [now, setNow] = useState(Date.now());
+  const [at, setAt] = useState(Date.now());
+  useEffect(() => { setAt(Date.now()); }, [rln]);
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+  const ep = rln && rln.installed ? rln.epoch : null;
+  const limit = (rln && rln.rateLimit) || 100;
+  const used = ep ? ep.used : 0;
+  const frac = Math.min(1, used / limit);
+  const left = ep ? ep.endsInSec - (now - at) / 1000 : 0;
+  const barColor = frac >= 1 ? C.red : frac >= 0.8 ? C.amber : C.green;
+  const head = !started ? "Off on this phone" : rln && rln.installed ? "On · proofs made on this phone" : "Not available";
+  const changed = on !== started;
+  return (
+    <View style={s.bearer}>
+      <View style={s.bHead}>
+        <View style={[s.dot, { backgroundColor: started && rln && rln.installed ? C.green : C.amber }]} />
+        <Text style={s.bName}>{head}</Text>
+        <View style={{ flex: 1 }} />
+        <Text style={s.bState}>{limit} msgs / 10 min</Text>
+      </View>
+      {ep ? (
+        <>
+          <View style={s.rlnTrack}><View style={[s.rlnFill, { width: `${frac * 100}%`, backgroundColor: barColor }]} /></View>
+          <Text style={s.bStats}>{`Sent ${used} of ${limit} this window · ${Math.max(0, limit - used)} left · next window in ${mmss(left)}`}</Text>
+          <Text style={s.bStats}>{rln.proofs ? `Proof: ${rln.medianMs} ms typical, ${rln.p95Ms} ms slow (p95), ${rln.maxMs} ms worst · ${rln.proofs} made` : "No proofs yet — they're made when an app sends."}</Text>
+        </>
+      ) : null}
+      <View style={s.ctrlRow}>
+        <Text style={s.ctrlLabel}>Make proofs on this phone</Text>
+        <Switch value={on} onValueChange={(v) => { void setRlnProofsSetting(v); }} />
+      </View>
+      {changed ? (
+        <TouchableOpacity style={[s.btn, s.allow, { marginTop: 8, alignSelf: "flex-start", paddingHorizontal: 14 }]} onPress={() => { try { (NativeModules as any).LoamMesh?.restartApp?.(); } catch { /* */ } }}>
+          <Text style={[s.btnT, { color: "#14100C" }]}>Restart Loam to apply</Text>
+        </TouchableOpacity>
+      ) : null}
+      <Text style={s.why}>
+        Every message on the Logos network will need a proof that its sender stays within a limit; all apps on this phone share it.
+        {rln && rln.installed ? " This build uses a TEST identity that isn't registered yet — the proofs are real work (that's what the timing measures), but the network doesn't check them yet." : ""}
+      </Text>
+    </View>
+  );
+}
+
 const C = {
   ground: "#14100C", surface: "#1E1813", tileMid: "#2C2318", tileTop: "#3A2E20",
   ink: "#ECE5D6", inkSoft: "#A08E76", inkFaint: "#7C6D58",
-  green: "#5CB636", sprout: "#8ECB6F", greenBright: "#9CE873", clay: "#D2894E", amber: "#D2894E",
+  green: "#5CB636", sprout: "#8ECB6F", greenBright: "#9CE873", clay: "#D2894E", amber: "#D2894E", red: "#D2544E",
 };
 const s = StyleSheet.create({
   scroll: { flex: 1, backgroundColor: C.ground },
@@ -314,6 +369,8 @@ const s = StyleSheet.create({
   ctrlRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 12 },
   ctrlLabel: { color: C.inkSoft, fontSize: 14, fontWeight: "600" },
   why: { color: C.inkFaint, fontSize: 12, lineHeight: 18, marginTop: 12 },
+  rlnTrack: { height: 6, borderRadius: 3, backgroundColor: C.tileMid, marginTop: 12, overflow: "hidden" },
+  rlnFill: { height: 6, borderRadius: 3 },
   whyB: { color: C.sprout, fontWeight: "700" },
   fg: { color: C.inkFaint, fontSize: 11, fontFamily: "monospace", marginTop: 8, textAlign: "center" },
   // requests / approved apps

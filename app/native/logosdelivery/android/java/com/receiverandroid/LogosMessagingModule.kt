@@ -103,6 +103,7 @@ class LogosMessagingModule(reactContext: ReactApplicationContext) : ReactContext
       System.loadLibrary("c++_shared")
       System.loadLibrary("rln")
       System.loadLibrary("logosdelivery")
+      System.loadLibrary("loamrln")
       System.loadLibrary("logos_messaging_jni")
       libsLoaded = true
     }
@@ -111,6 +112,9 @@ class LogosMessagingModule(reactContext: ReactApplicationContext) : ReactContext
   override fun getName() = "LogosMessaging"
 
   external fun wakuSetup()
+  // RLN (loam_rln.c): install the plugin BEFORE wakuNew; stats for the copyable Loam stats.
+  external fun rlnInstall(dir: String): String
+  external fun rlnStats(): String
   external fun wakuNew(configJson: String): WakuPtr
   external fun wakuStart(ctx: Long): WakuResult
   external fun wakuVersion(ctx: Long): WakuResult
@@ -165,6 +169,23 @@ class LogosMessagingModule(reactContext: ReactApplicationContext) : ReactContext
     }
     wakuSetup()
     promise.resolve(null)
+  }
+
+  // Install Loam's RLN plugin (the phone makes its own proofs). Call after setup(), before new().
+  @ReactMethod
+  fun rlnInstall(promise: Promise) {
+    try {
+      ensureLibsLoaded()
+      val dir = java.io.File(reactApplicationContext.filesDir, "rln").apply { mkdirs() }
+      promise.resolve(rlnInstall(dir.absolutePath))
+    } catch (t: Throwable) {
+      promise.reject("rln", "RLN plugin unavailable: ${t.message}")
+    }
+  }
+
+  @ReactMethod
+  fun rlnStats(promise: Promise) {
+    try { promise.resolve(if (libsLoaded) rlnStats() else "{\"installed\":false}") } catch (t: Throwable) { promise.resolve("{\"installed\":false}") }
   }
 
   @ReactMethod

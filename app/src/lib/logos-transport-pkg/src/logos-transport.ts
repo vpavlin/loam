@@ -63,6 +63,14 @@ let NODE_MODE: NodeMode = "Edge";
 export function setNodeMode(m: NodeMode) { NODE_MODE = m === "Edge" ? "Edge" : "Core"; }
 export function getNodeMode(): NodeMode { return NODE_MODE; }
 
+// RLN proofs made on the phone (loam-transport ADR 0024). Opt-in, and only where the native module
+// carries Loam's RLN plugin (LogosMessaging.rlnInstall): it is installed before the node is created,
+// and the node gets rlnDisableValidation so peers sending without proofs (most, today) still get in.
+// Read only at node start.
+let RLN_PROOFS = false;
+export function setRlnProofs(on: boolean) { RLN_PROOFS = !!on; }
+export function getRlnProofs(): boolean { return RLN_PROOFS; }
+
 export const ENTRY_NODES: string[] = [
   "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmN2cCRGr3UWnuvrguHWGPbey2KjCwiCRHE1ELYiPob9uH",
   "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmPafWwkUdmfNmm9agyNaKhHPkwLKRJx2WzP4YxCtZpsGT",
@@ -93,7 +101,8 @@ export type OnStatus = (s: string) => void;
 function buildConfig(): any {
   return { mode: NODE_MODE, preset: "", clusterId: 2, numShardsInNetwork: 8, maxMessageSize: "150KiB",
     discv5Discovery: true, enableKadDiscovery: true, reliabilityEnabled: true,
-    tcpPort: 0, discv5UdpPort: 0, entryNodes: ENTRY_NODES };
+    tcpPort: 0, discv5UdpPort: 0, entryNodes: ENTRY_NODES,
+    ...(RLN_PROOFS ? { rlnDisableValidation: true } : {}) };
 }
 
 // KYM payloadCandidates — verbatim. Passed into RealNode so its listener/store stay pure.
@@ -144,7 +153,7 @@ let backend: RealNode | ServiceNode | null = null;
 let shared: SharedDeliveryNode | null = null;
 let tenant: Tenant | null = null;
 function makeReal(): RealNode {
-  return new RealNode({ counters, diag, payloadCandidates, entryNodes: ENTRY_NODES, buildConfig,
+  return new RealNode({ counters, diag, payloadCandidates, entryNodes: ENTRY_NODES, buildConfig, rlnProofs: () => RLN_PROOFS,
     SETTLE_MS, FILTER_RENEW_MS, STORE_PAGE, STORE_TIMEOUT_MS, STORE_MAX_PAGES });
 }
 function wire(b: RealNode | ServiceNode) {
@@ -534,3 +543,11 @@ export function refreshPeerInfo(): Promise<void> { ensure(); return backend!.ref
 
 // Per-topic plain relay instead of SDS channels (relay-topics.ts): Scala by default.
 export { setTopicMode, isRelayTopic } from "./relay-topics";
+
+// The phone's RLN plugin stats (Loam): proofs made, timing (median/p95/max ms), this epoch's use.
+// {installed:false} where the plugin isn't present or wasn't installed.
+export async function rlnStats(): Promise<any> {
+  const LM = (NativeModules as any).LogosMessaging;
+  if (!LM || typeof LM.rlnStats !== "function") return { installed: false };
+  try { return JSON.parse(await LM.rlnStats()); } catch { return { installed: false }; }
+}

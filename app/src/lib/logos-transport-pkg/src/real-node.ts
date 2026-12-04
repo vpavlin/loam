@@ -22,6 +22,7 @@ export interface RealNodeDeps {
   payloadCandidates: (payload: any) => Uint8Array[];
   entryNodes: string[];
   buildConfig: () => any;          // reads current NODE_MODE at call time
+  rlnProofs?: () => boolean;       // install the native RLN plugin before new() (Loam only)
   SETTLE_MS: number;
   FILTER_RENEW_MS: number;
   STORE_PAGE: number;
@@ -151,7 +152,14 @@ export class RealNode implements UnderlyingNode {
     this.starting = (async () => {
       step("Starting node…");
       if (!this.didSetup) { await LogosMessaging.setup(); this.didSetup = true; }
-      const config = this.d.buildConfig();
+      let config = this.d.buildConfig();
+      // RLN: the plugin must be installed before the node is created (the library picks RLN then).
+      if (!this.ctx && this.d.rlnProofs && this.d.rlnProofs()) {
+        if (typeof LogosMessaging.rlnInstall === "function") {
+          try { const r = await LogosMessaging.rlnInstall(); mark("rln install " + String(r)); }
+          catch (e: any) { mark("rln install failed " + (e && e.message)); config = { ...config }; delete config.rlnDisableValidation; }
+        } else { config = { ...config }; delete config.rlnDisableValidation; }
+      }
       step("mode:" + (config && config.mode));
       // Reuse a node we already created (a start that failed after new(), or a restart after stop()):
       // a second LogosMessaging.new() in the same process segfaults the native library.
