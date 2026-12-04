@@ -127,7 +127,11 @@ function startMetricsLoop() {
     };
     // Expose to bound clients over AIDL, WITH the mesh state: a client runs no mesh itself, and
     // without `ble` it saw mesh=0 over Bluetooth-only and showed every post as "queued".
-    pushMetrics(c.peers, meshVal, bleNow);
+    // RLN summary for client apps' debug panels (the quota is shared by all of them): last poll's stats.
+    const rs = state.rln && state.rln.installed ? state.rln : null;
+    const sc = transport.sendCounts();
+    pushMetrics(c.peers, meshVal, bleNow, rs ? { used: rs.epoch?.used, limit: rs.rateLimit, endsInSec: rs.epoch?.endsInSec, proofs: rs.proofs,
+      medianMs: rs.medianMs, errors: rs.errors, byApp: Object.entries(sc.byApp).map(([a, n]) => a + ":" + n).join(" ") || "none" } : undefined);
     const d = t.meshRouteDiag?.() ?? { tx: [], owned: [], deliv: [], drop: [] };
     let r = state.radio;
     try { r = await LoamMeshRadio.stats(); } catch { /* */ }

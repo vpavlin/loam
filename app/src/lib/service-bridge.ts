@@ -17,8 +17,8 @@ export function serviceBridgeAvailable(): boolean { return !!Bridge; }
 // liveness + counters so a client (which runs no mesh of its own) isn't blind to Bluetooth: it can
 // show the mesh in its status/LoamDebug and, crucially, treat a nearby BLE peer as reachability so
 // its publishes confirm over BLE-only. The service stays a blind pipe — this is node health, not data.
-export function pushMetrics(peers: number, mesh: number, ble?: { peers: number; armed: boolean; forced: boolean; tx: number; rx: number; delivered: number; dropped: number }) {
-  try { Bridge?.setMetrics(JSON.stringify({ peers, mesh, ble })); } catch { /* */ }
+export function pushMetrics(peers: number, mesh: number, ble?: { peers: number; armed: boolean; forced: boolean; tx: number; rx: number; delivered: number; dropped: number }, rln?: any) {
+  try { Bridge?.setMetrics(JSON.stringify(rln ? { peers, mesh, ble, rln } : { peers, mesh, ble })); } catch { /* */ }
 }
 
 const GRANTS = (FileSystem.documentDirectory || "") + "logos-delivery-grants.json";
