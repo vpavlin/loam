@@ -549,5 +549,7 @@ export { setTopicMode, isRelayTopic } from "./relay-topics";
 export async function rlnStats(): Promise<any> {
   const LM = (NativeModules as any).LogosMessaging;
   if (!LM || typeof LM.rlnStats !== "function") return { installed: false };
-  try { return JSON.parse(await LM.rlnStats()); } catch { return { installed: false }; }
+  let raw = "";
+  try { raw = String(await LM.rlnStats()); return JSON.parse(raw); }
+  catch (e: any) { return { installed: false, unreadable: (raw || String(e?.message ?? e)).slice(0, 400) }; }
 }

@@ -91,7 +91,7 @@ export default function App() {
             ? `[rln] identity:${rln.identity} proofs:${rln.proofs} errors:${rln.errors} exhausted:${rln.exhausted} init:${rln.initMs}ms` +
               `\n  prove ms: median ${rln.medianMs ?? "-"}  p95 ${rln.p95Ms ?? "-"}  min ${rln.minMs ?? "-"}  max ${rln.maxMs}  mean ${rln.meanMs}  last ${rln.lastMs}  (last ${rln.window ?? 0})` +
               `\n  epoch ${rln.epoch?.index}: used ${rln.epoch?.used}/${rln.rateLimit}  queueMax:${rln.queueMax}${rln.lastError ? "  lastError: " + rln.lastError : ""}`
-            : `[rln] ${rlnStarted ? "plugin not installed" : "off on this phone"}`,
+            : `[rln] ${rln && rln.unreadable ? "stats unreadable: " + rln.unreadable : rlnStarted ? "plugin not installed" : "off on this phone"}  install: ${(globalThis as any).__loamRlnInstall ?? "not tried"}`,
         ].join("\n");
         try { await Clipboard.setStringAsync(dump); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* */ }
       }}>
@@ -299,7 +299,7 @@ function RlnCard({ rln, on, started }: { rln: any; on: boolean; started: boolean
   const frac = Math.min(1, used / limit);
   const left = ep ? ep.endsInSec - (now - at) / 1000 : 0;
   const barColor = frac >= 1 ? C.red : frac >= 0.8 ? C.amber : C.green;
-  const head = !started ? "Off on this phone" : rln && rln.installed ? "On · proofs made on this phone" : "Not available";
+  const head = !started ? "Off on this phone" : rln && rln.installed ? "On · proofs made on this phone" : rln && rln.unreadable ? "On · stats unreadable (copy the stats)" : "Not available";
   const changed = on !== started;
   return (
     <View style={s.bearer}>

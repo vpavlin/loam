@@ -219,7 +219,12 @@ static void prove(Job *j) {
     jstr(r, "error", e, sizeof e);
     pthread_mutex_lock(&g_mu);
     g_errors++;
-    snprintf(g_lastError, sizeof g_lastError, "%s", e);
+    // JSON-safe: rlnStats prints it inside "…" (a backslash or quote from the engine's own JSON broke
+    // the stats, and the app then showed "plugin not installed")
+    size_t k = 0;
+    for (size_t i = 0; e[i] && k + 1 < sizeof g_lastError; i++)
+      g_lastError[k++] = (e[i] == '"' || e[i] == '\\' || (unsigned char)e[i] < 0x20) ? '\'' : e[i];
+    g_lastError[k] = 0;
     pthread_mutex_unlock(&g_mu);
     LOGW("prove failed: %s", e);
     replyErr(j->reqId, "transient", "proof failed");
@@ -254,7 +259,8 @@ static void *worker(void *arg) {
   char *r = loamrln_init();
   if (r) {
     pthread_mutex_lock(&g_mu);
-    g_initMs = jnum(r, "ms");
+    g_initMs = jok(r) ? jnum(r, "ms") : -2;   // -2 = the circuit didn't load
+    if (!jok(r)) LOGW("loamrln_init failed: %.200s", r);
     pthread_mutex_unlock(&g_mu);
     loamrln_free(r);
   }

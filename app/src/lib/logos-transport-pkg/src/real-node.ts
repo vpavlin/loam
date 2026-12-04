@@ -156,9 +156,9 @@ export class RealNode implements UnderlyingNode {
       // RLN: the plugin must be installed before the node is created (the library picks RLN then).
       if (!this.ctx && this.d.rlnProofs && this.d.rlnProofs()) {
         if (typeof LogosMessaging.rlnInstall === "function") {
-          try { const r = await LogosMessaging.rlnInstall(); mark("rln install " + String(r)); }
-          catch (e: any) { mark("rln install failed " + (e && e.message)); config = { ...config }; delete config.rlnDisableValidation; }
-        } else { config = { ...config }; delete config.rlnDisableValidation; }
+          try { const r = await LogosMessaging.rlnInstall(); mark("rln install " + String(r)); (globalThis as any).__loamRlnInstall = String(r); }
+          catch (e: any) { mark("rln install failed " + (e && e.message)); (globalThis as any).__loamRlnInstall = "failed: " + (e && e.message); config = { ...config }; delete config.rlnDisableValidation; }
+        } else { (globalThis as any).__loamRlnInstall = "no rlnInstall in this build"; config = { ...config }; delete config.rlnDisableValidation; }
       }
       step("mode:" + (config && config.mode));
       // Reuse a node we already created (a start that failed after new(), or a restart after stop()):
