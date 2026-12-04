@@ -32,7 +32,8 @@ export interface UnderlyingNode {
   isReady(): boolean;
   // Optional cold-start history pull (waku_store_query) over the joined topics. Present on the real
   // node, absent on mocks/stubs. onCandidates(topic, candidates) is invoked per stored message.
-  storeSync?(onCandidates: (topic: string, candidates: Uint8Array[], meta?: RxMeta) => boolean, topics?: string[]): Promise<{ msgs: number; events: number; detail: string }>;
+  // sinceMs: per topic, ask the store only for messages at or after this network time (ms). Absent = all.
+  storeSync?(onCandidates: (topic: string, candidates: Uint8Array[], meta?: RxMeta) => boolean, topics?: string[], sinceMs?: Map<string, number>): Promise<{ msgs: number; events: number; detail: string }>;
 }
 
 export class SharedDeliveryNode {
@@ -108,7 +109,7 @@ export class SharedDeliveryNode {
     if (!this.node.storeSync) return { msgs: 0, events: 0, detail: "node has no store query" };
     // Only THIS tenant's topics are queried (a pull used to walk every app's topics). Results are routed
     // to every owner like a live receive, so a pull coalesced with another app's request serves both.
-    return this.node.storeSync((topic, candidates, meta) => this._route(topic, candidates as any, meta), [...t.topics]);
+    return this.node.storeSync((topic, candidates, meta) => this._route(topic, candidates as any, meta), [...t.topics], t.storeSince());
   }
 
   // Returns true iff some owning tenant opened (decrypted) the message.
@@ -196,7 +197,19 @@ export class Tenant {
     this.cb = null;
   }
 
+  // Newest network time (ms) this tenant has received per topic, live or from history. The next store
+  // pull asks only from STORE_OVERLAP_MS before it: a full pull replayed ~1000 messages to the app on every
+  // resync. The overlap covers races and store nodes that hold different messages. A new tenant (new app,
+  // or after Loam restarts) has none and gets the full history once.
+  static readonly STORE_OVERLAP_MS = 5 * 60_000;
+  private newestMs = new Map<string, number>();
+  storeSince(): Map<string, number> {
+    const m = new Map<string, number>();
+    for (const [t, ms] of this.newestMs) m.set(t, ms - Tenant.STORE_OVERLAP_MS);
+    return m;
+  }
   _deliver(topic: string, payload: any, meta: RxMeta = NO_META): boolean {
+    if (meta && meta.tsMs > 0 && meta.tsMs > (this.newestMs.get(topic) ?? 0)) this.newestMs.set(topic, meta.tsMs);
     if (this.cb) return this.cb(topic, payload, meta);   // live — deliver to the app now
     if (this.cacheLimit > 0) {                       // detached + opted-in → cache it
       this.buffer.push({ topic, payload, meta });

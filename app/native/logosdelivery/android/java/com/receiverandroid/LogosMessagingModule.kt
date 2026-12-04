@@ -115,6 +115,7 @@ class LogosMessagingModule(reactContext: ReactApplicationContext) : ReactContext
   // RLN (loam_rln.c): install the plugin BEFORE wakuNew; stats for the copyable Loam stats.
   external fun nativeRlnInstall(dir: String): String
   external fun nativeRlnStats(): String
+  external fun nativeRlnChain(req: String): String
   external fun wakuNew(configJson: String): WakuPtr
   external fun wakuStart(ctx: Long): WakuResult
   external fun wakuVersion(ctx: Long): WakuResult
@@ -187,6 +188,16 @@ class LogosMessagingModule(reactContext: ReactApplicationContext) : ReactContext
   fun rlnStats(promise: Promise) {
     try { promise.resolve(if (libsLoaded) nativeRlnStats() else "{\"installed\":false,\"why\":\"native libraries not loaded\"}") }
     catch (t: Throwable) { promise.resolve(org.json.JSONObject().put("installed", false).put("why", "rlnStats threw: $t").toString()) }
+  }
+
+  // The phone's membership from the chain (ADR 0025): the app fetches the registry's accounts, the
+  // plugin's libloamrln decodes them and keeps the Merkle path a registered identity proves with.
+  @ReactMethod
+  fun rlnChain(req: String, promise: Promise) {
+    try {
+      if (!libsLoaded) { promise.resolve("{\"ok\":false,\"error\":\"native libraries not loaded\"}"); return }
+      promise.resolve(nativeRlnChain(req))
+    } catch (t: Throwable) { promise.resolve(org.json.JSONObject().put("ok", false).put("error", "rlnChain threw: $t").toString()) }
   }
 
   @ReactMethod

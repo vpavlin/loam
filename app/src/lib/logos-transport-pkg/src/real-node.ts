@@ -282,12 +282,12 @@ export class RealNode implements UnderlyingNode {
 
   // Cursor-paged history pull over the given topics (default: every joined topic). Hands each stored
   // message's candidates to onCandidates and returns {msgs, events, detail}.
-  storeSync(onCandidates: (topic: string, candidates: Uint8Array[], meta?: RxMeta) => boolean, topics?: string[]): Promise<{ msgs: number; events: number; detail: string }> {
-    const run = this.storeChain.then(() => this.storeSyncNow(onCandidates, topics), () => this.storeSyncNow(onCandidates, topics));
+  storeSync(onCandidates: (topic: string, candidates: Uint8Array[], meta?: RxMeta) => boolean, topics?: string[], sinceMs?: Map<string, number>): Promise<{ msgs: number; events: number; detail: string }> {
+    const run = this.storeChain.then(() => this.storeSyncNow(onCandidates, topics, sinceMs), () => this.storeSyncNow(onCandidates, topics, sinceMs));
     this.storeChain = run.catch(() => { /* */ });
     return run;
   }
-  private async storeSyncNow(onCandidates: (topic: string, candidates: Uint8Array[], meta?: RxMeta) => boolean, topics?: string[]): Promise<{ msgs: number; events: number; detail: string }> {
+  private async storeSyncNow(onCandidates: (topic: string, candidates: Uint8Array[], meta?: RxMeta) => boolean, topics?: string[], sinceMs?: Map<string, number>): Promise<{ msgs: number; events: number; detail: string }> {
     const now = Date.now();
     // A topic whose join is still pending (its subscribe or channelCreate failed; the renew tick retries
     // it) is queried too: Store needs no subscription, and skipping it answered "accepted" with nothing.
@@ -314,6 +314,10 @@ export class RealNode implements UnderlyingNode {
           contentTopics: [topic], includeData: true, paginationForward: true, paginationLimit: this.d.STORE_PAGE,
         };
         if (cursor) query.paginationCursor = cursor;
+        // Only what's newer than the caller last saw (minus its overlap). The key is timeStart (ns) —
+        // liblogosdelivery's store_api.nim; "startTime" is silently ignored (checked on v0.41).
+        const since = sinceMs?.get(topic);
+        if (since && since > 0) query.timeStart = `${Math.floor(since)}000000`;
         let respStr: string | null = null;
         for (const peer of peers) { // ask a couple of fleet nodes until one answers this page
           try { respStr = await LogosMessaging.storeQuery(ctx, JSON.stringify(query), peer, Math.min(this.d.STORE_TIMEOUT_MS, RealNode.STORE_QUERY_TIMEOUT_MS)); if (respStr) break; }
@@ -336,7 +340,7 @@ export class RealNode implements UnderlyingNode {
       }
       if (note !== "no store peer answered") this.storeFetchedAt.set(topic, Date.now());
       totalMsgs += topicMsgs; totalEvents += topicEvents;
-      parts.push(`${label}:${topicMsgs}m/${topicEvents}e${note ? `(${note})` : ""}`);
+      parts.push(`${label}:${topicMsgs}m/${topicEvents}e${sinceMs?.get(topic) ? "+" : ""}${note ? `(${note})` : ""}`);
     }
     this.storeInfo = `store: ${totalMsgs} msg → ${totalEvents} ev  [${parts.join("  ")}]`;
     return { msgs: totalMsgs, events: totalEvents, detail: this.storeInfo };

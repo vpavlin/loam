@@ -6,6 +6,7 @@ import { LoamMeshRadio } from "./logos-transport-pkg/native/blemesh/loam-mesh-ra
 import { WsMeshRadio } from "./logos-transport-pkg/src/ws-mesh-radio";
 import { startKeepAlive } from "./keepalive";
 import { preloadGrants, initServiceBridge, pushMetrics } from "./service-bridge";
+import { SPONSOR_TOPIC, startMembership, onSponsorFrames, checkMembership, type Membership } from "./rln-membership";
 
 // HEADLESS BOOT. Loam's job is to host the device-wide shared node that other apps bind over AIDL
 // (LogosDeliveryService). That must not depend on the UI being open: when a client binds and Android
@@ -40,6 +41,7 @@ export type BootState = {
   rlnOn: boolean;                        // proofs on this phone (persisted; applies at the next start)
   rlnStarted: boolean;                   // the setting the node was STARTED with
   rln: any;                              // the native RLN plugin's stats (rlnStats)
+  rlnMember: Membership;                 // the registered membership, read from the chain (ADR 0025)
 };
 
 let state: BootState = {
@@ -47,7 +49,7 @@ let state: BootState = {
   net: { peers: -1, mesh: -1, rx: 0 },
   ble: { armed: false, peers: 0, tx: 0, rx: 0, forced: false, delivered: 0, dropped: 0, tx_t: [], own_t: [], del_t: [], drop_t: [] },
   radio: "", crash: "", tele: { enabled: false }, teleSecret: "", teleOn: false, meshForced: false, grantsTick: 0,
-  headless: true, rlnOn: true, rlnStarted: false, rln: { installed: false },
+  headless: true, rlnOn: true, rlnStarted: false, rln: { installed: false }, rlnMember: { phase: "unknown" },
 };
 const listeners = new Set<(s: BootState) => void>();
 function set(patch: Partial<BootState>) {
@@ -128,7 +130,7 @@ function startMetricsLoop() {
     // Expose to bound clients over AIDL, WITH the mesh state: a client runs no mesh itself, and
     // without `ble` it saw mesh=0 over Bluetooth-only and showed every post as "queued".
     // RLN summary for client apps' debug panels (the quota is shared by all of them): last poll's stats.
-    const rs = state.rln && state.rln.installed ? state.rln : null;
+    const rs = state.rln && state.rln.installed && state.rln.proving ? state.rln : null;
     const sc = transport.sendCounts();
     pushMetrics(c.peers, meshVal, bleNow, rs ? { used: rs.epoch?.used, limit: rs.rateLimit, endsInSec: rs.epoch?.endsInSec, proofs: rs.proofs,
       medianMs: rs.medianMs, errors: rs.errors, byApp: Object.entries(sc.byApp).map(([a, n]) => a + ":" + n).join(" ") || "none" } : undefined);
@@ -195,7 +197,12 @@ async function run(): Promise<void> {
     // Don't let a node-start failure skip the service bridge below. On an x86_64 emulator start
     // throws (no native Waku lib), but the mesh + AIDL approval flow must still run.
     try {
-      await transport.start({ deviceId, senderSecret, topics: [PROBE_TOPIC], onReceive: () => !!meshWsUrl, onStatus: (s) => set({ status: s }) });
+      // SPONSOR_TOPIC: a hub's answer to our membership request (rln-membership.ts)
+      await transport.start({ deviceId, senderSecret, topics: [PROBE_TOPIC, SPONSOR_TOPIC], onStatus: (s) => set({ status: s }),
+        onReceive: (topic, frames) => {
+          if (topic === SPONSOR_TOPIC) { onSponsorFrames(frames); return true; }
+          return !!meshWsUrl;
+        } });
     } catch (e: any) { set({ status: "node start failed (mesh/AIDL still up): " + String((e && e.message) || e) }); }
     // Device-wide BLE offline mesh (ADR 0012): register the radio once; the transport auto-arms
     // the mesh when the fleet path drops — so EVERY bound app keeps syncing over Bluetooth.
@@ -210,6 +217,15 @@ async function run(): Promise<void> {
     // while no JS was running (the whole point of booting headless).
     await initServiceBridge(bumpGrants);
     mark(`bridge ready (${uiMounts > 0 ? "ui" : "headless"})`);
+    // A registered RLN membership for this phone's identity (ADR 0025): read from the chain, asked of a hub.
+    if (state.rlnStarted) {
+      startMembership({
+        publish: (t, b) => transport.publishSealed(t, b),
+        commitment: async () => { const r = await transport.rlnStats(); return r && r.installed ? String(r.commitmentFull || "") : ""; },
+        onChange: (mm) => set({ rlnMember: mm }),
+        mark,
+      });
+    }
     // Offline-first telemetry is a transport FEATURE: the node buffers its own diagnostics offline +
     // flushes to a sealed topic when the fleet returns. Configured at RUNTIME (persisted secret, set
     // in the UI) with a build-time EXPO_PUBLIC_TELEMETRY_SECRET fallback. Empty = off.
@@ -255,3 +271,6 @@ export async function setRlnProofsSetting(on: boolean): Promise<void> {
   try { await SecureStore.setItemAsync("loam-rln-proofs", on ? "on" : "off"); } catch { /* */ }
   set({ rlnOn: on });
 }
+
+// The RLN card's "Check now": read the membership from the chain now (and ask a hub if unregistered).
+export function checkRlnMembership(): void { checkMembership(true).catch(() => { /* shown in state */ }); }

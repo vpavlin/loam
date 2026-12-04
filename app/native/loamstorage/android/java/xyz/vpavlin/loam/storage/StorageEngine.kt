@@ -61,8 +61,12 @@ object StorageEngine {
     @Volatile var restarts = 0                // automatic restarts after a network change or a stall
     val callers: MutableSet<String> = ConcurrentHashMap.newKeySet()
     val peers = ArrayList<Pair<String, Array<String>>>()
+    // what happened, for the copyable stats: peers given, each dial's answer, the manifest's (on-device evidence)
+    val notes = java.util.concurrent.ConcurrentLinkedDeque<String>()
+    fun note(s: String) { notes.add(s.take(160)); while (notes.size > 12) notes.pollFirst() }
     fun json(): String = JSONObject().put("cid", cid).put("state", state).put("bytes", bytes).put("total", total)
-      .apply { error?.let { put("error", it) }; if (state == "fetching" && activeAt > 0) put("idleMs", System.currentTimeMillis() - activeAt); if (restarts > 0) put("restarts", restarts) }.toString()
+      .apply { error?.let { put("error", it) }; if (state == "fetching" && activeAt > 0) put("idleMs", System.currentTimeMillis() - activeAt); if (restarts > 0) put("restarts", restarts)
+        if (notes.isNotEmpty()) put("notes", JSONArray(notes.toList())) }.toString()
   }
 
   private lateinit var app: Context
@@ -259,7 +263,10 @@ object StorageEngine {
     return JSONObject().put("enabled", enabled).put("state", nodeState()).put("running", node != 0L).put("online", online()).put("cacheBytes", files.sumOf { it.length() })
       .put("cacheFiles", files.size).put("cacheCap", cacheCap)
       .put("jobs", JSONArray(mine.map { j -> JSONObject(j.json()).apply { if (ck == null) put("apps", JSONArray(j.callers.map { it.substringBefore('|') })) } }))
-      .apply { nodeError?.let { put("nodeError", it) } }.toString()
+      .apply { nodeError?.let { put("nodeError", it) }
+        // Loam's own view (no caller key): the last finished jobs too, with their notes, for the copyable stats
+        if (ck == null) put("recent", JSONArray(jobs.values.filter { !active(it) }.sortedByDescending { it.finishedAt }.take(5)
+          .map { j -> JSONObject(j.json()).put("apps", JSONArray(j.callers.map { it.substringBefore('|') })).put("agoS", (System.currentTimeMillis() - j.finishedAt) / 1000) })) }.toString()
   }
 
   // ── the job ─────────────────────────────────────────────────────────────────────────────────
@@ -276,13 +283,19 @@ object StorageEngine {
       job.state = "fetching"; job.activeAt = System.currentTimeMillis()
       progress = startProgress(job, part)
       val c = ensureNode() ?: run { fail(job, "node: ${nodeError ?: "did not start"}"); return }
-      for ((peerId, addrs) in job.peers) {
+      val given = synchronized(job.peers) { job.peers.toList() }
+      if (given.isEmpty()) job.note("no peers given: DHT lookup only")
+      for ((peerId, addrs) in given) {
         if (job.cancelled) break
-        try { StorageNative.storageConnect(c, peerId, addrs) } catch (t: Throwable) { Log.w(TAG, "connect", t) }
+        val t0 = System.currentTimeMillis()
+        val r = try { StorageNative.storageConnect(c, peerId, addrs) } catch (t: Throwable) { Log.w(TAG, "connect", t); "threw: $t" }
+        job.note("connect …${peerId.takeLast(8)} ${addrs.joinToString(",").ifEmpty { "(no addrs)" }}: ${r.take(80)} (${System.currentTimeMillis() - t0} ms)")
       }
       if (job.cancelled) { job.state = "cancelled"; return }
       // size first, from the manifest alone
+      val tm = System.currentTimeMillis()
       val man = JSONObject(StorageNative.storageDownloadManifest(c, cid))
+      job.note("manifest: ${if (man.optBoolean("ok")) "ok" else man.optString("err").take(100)} (${System.currentTimeMillis() - tm} ms)")
       if (!man.optBoolean("ok")) { fail(job, classify(man.optString("err"))); return }
       val size = Regex("\"datasetSize\"\\s*:\\s*(\\d+)").find(man.optString("msg"))?.groupValues?.get(1)?.toLongOrNull()
         ?: run { fail(job, "size unknown"); return }
