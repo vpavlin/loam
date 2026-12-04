@@ -76,7 +76,9 @@ export function start(secret: string, opts?: { deviceId?: string; everyMs?: numb
   topic = `/loam-telemetry/1/${hex(hmac(sha256, K, enc("loam-telemetry/topic/v1")).slice(0, 16))}/proto`;
   enabled = true;
   try { void join([topic]); } catch { /* */ }
-  const every = opts?.everyMs && opts.everyMs > 0 ? opts.everyMs : 5000;
+  // One snapshot = one network message = one RLN proof from the phone's shared quota (100 per 10 min).
+  // Every 5 s was 120 per window — more than the whole quota. Once a minute = 10.
+  const every = opts?.everyMs && opts.everyMs > 0 ? opts.everyMs : 60_000;
   void load();
   timer = setInterval(() => { void tick(); }, every);
   void tick();

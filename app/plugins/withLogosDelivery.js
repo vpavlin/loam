@@ -19,7 +19,7 @@ const { withDangerousMod, withMainApplication, withAppBuildGradle, withGradlePro
 const fs = require("fs");
 const path = require("path");
 
-const LIBS = ["libc++_shared.so", "librln.so", "liblogosdelivery.so", "liblogos_messaging_jni.so"];
+const LIBS = ["libc++_shared.so", "librln.so", "libloamrln.so", "liblogosdelivery.so", "liblogos_messaging_jni.so"];
 
 function copyDir(src, dst) {
   if (!fs.existsSync(src)) return;
@@ -84,6 +84,9 @@ const withGson = (config) =>
 
 const withLegacyPackaging = (config) =>
   withGradleProperties(config, (cfg) => {
+    // liblogosdelivery v0.41 needs Android 11 (memfd_create): on older phones it wouldn't load.
+    cfg.modResults = cfg.modResults.filter((p) => !(p.type === "property" && p.key === "android.minSdkVersion"));
+    cfg.modResults.push({ type: "property", key: "android.minSdkVersion", value: "30" });
     cfg.modResults = cfg.modResults.filter((p) => !(p.type === "property" && p.key === "expo.useLegacyPackaging"));
     cfg.modResults.push({ type: "property", key: "expo.useLegacyPackaging", value: "true" });
     return cfg;

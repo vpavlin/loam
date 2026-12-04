@@ -37,6 +37,9 @@ export type BootState = {
   meshForced: boolean;
   grantsTick: number;                    // bumped on any consent-list change (re-read lists())
   headless: boolean;                     // no UI attached (yet)
+  rlnOn: boolean;                        // proofs on this phone (persisted; applies at the next start)
+  rlnStarted: boolean;                   // the setting the node was STARTED with
+  rln: any;                              // the native RLN plugin's stats (rlnStats)
 };
 
 let state: BootState = {
@@ -44,7 +47,7 @@ let state: BootState = {
   net: { peers: -1, mesh: -1, rx: 0 },
   ble: { armed: false, peers: 0, tx: 0, rx: 0, forced: false, delivered: 0, dropped: 0, tx_t: [], own_t: [], del_t: [], drop_t: [] },
   radio: "", crash: "", tele: { enabled: false }, teleSecret: "", teleOn: false, meshForced: false, grantsTick: 0,
-  headless: true,
+  headless: true, rlnOn: true, rlnStarted: false, rln: { installed: false },
 };
 const listeners = new Set<(s: BootState) => void>();
 function set(patch: Partial<BootState>) {
@@ -124,7 +127,11 @@ function startMetricsLoop() {
     };
     // Expose to bound clients over AIDL, WITH the mesh state: a client runs no mesh itself, and
     // without `ble` it saw mesh=0 over Bluetooth-only and showed every post as "queued".
-    pushMetrics(c.peers, meshVal, bleNow);
+    // RLN summary for client apps' debug panels (the quota is shared by all of them): last poll's stats.
+    const rs = state.rln && state.rln.installed ? state.rln : null;
+    const sc = transport.sendCounts();
+    pushMetrics(c.peers, meshVal, bleNow, rs ? { used: rs.epoch?.used, limit: rs.rateLimit, endsInSec: rs.epoch?.endsInSec, proofs: rs.proofs,
+      medianMs: rs.medianMs, errors: rs.errors, byApp: Object.entries(sc.byApp).map(([a, n]) => a + ":" + n).join(" ") || "none" } : undefined);
     const d = t.meshRouteDiag?.() ?? { tx: [], owned: [], deliv: [], drop: [] };
     let r = state.radio;
     try { r = await LoamMeshRadio.stats(); } catch { /* */ }
@@ -132,7 +139,10 @@ function startMetricsLoop() {
     // telemetry self-drives inside the transport now — just read its status for the UI.
     let tele = state.tele;
     try { tele = transport.telemetryStatus(); } catch { /* */ }
-    set({ net: { peers: c.peers, mesh: meshVal, rx: c.rxRaw }, ble: { ...bleNow, tx_t: d.tx, own_t: d.owned, del_t: d.deliv, drop_t: d.drop }, radio: r, tele });
+    let rln = state.rln;
+    try { rln = await transport.rlnStats(); } catch { /* */ }
+    if (rln && rln.installed && beat % 10 === 1) mark(`rln proofs=${rln.proofs} med=${rln.medianMs ?? "-"}ms p95=${rln.p95Ms ?? "-"}ms err=${rln.errors} epoch ${rln.epoch?.used}/${rln.rateLimit}`);
+    set({ rln, net: { peers: c.peers, mesh: meshVal, rx: c.rxRaw }, ble: { ...bleNow, tx_t: d.tx, own_t: d.owned, del_t: d.deliv, drop_t: d.drop }, radio: r, tele });
   }, 3000);
 }
 
@@ -158,6 +168,10 @@ async function run(): Promise<void> {
     let m: Mode = "Edge";
     try { m = ((await SecureStore.getItemAsync("logos-delivery-nodemode")) as Mode) || "Edge"; } catch { /* */ }
     set({ nodeMode: m }); transport.setNodeMode(m);
+    // RLN proofs made on this phone (ADR 0024). On unless switched off; read at node start.
+    let rlnOn = true;
+    try { rlnOn = (await SecureStore.getItemAsync("loam-rln-proofs")) !== "off"; } catch { /* */ }
+    set({ rlnOn, rlnStarted: rlnOn }); transport.setRlnProofs(rlnOn);
     const deviceId = await getDeviceId();
     const senderSecret = await getSenderSecret();
     // EXPO_PUBLIC_MESH_WS_URL (a test/CI build flag) swaps the native GATT radio for a mock
@@ -233,4 +247,11 @@ export async function setTelemetryEnabled(on: boolean, secret: string) {
 export async function dismissCrash() {
   try { await (NativeModules as any).LoamMesh?.clearCrash?.(); } catch { /* */ }
   set({ crash: "" });
+}
+
+// The RLN switch (Loam card). Persisted; the node picks it up at its next start (an Android node can't
+// be made twice in one process), so the card says "applies after restart" until then.
+export async function setRlnProofsSetting(on: boolean): Promise<void> {
+  try { await SecureStore.setItemAsync("loam-rln-proofs", on ? "on" : "off"); } catch { /* */ }
+  set({ rlnOn: on });
 }

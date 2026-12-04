@@ -6,6 +6,7 @@
 // Swapping RealNode for a device-wide shared-delivery service later is the only change.
 // The proven bring-up (join-before-settle), the listener, storeSync and the double-base64
 // send were moved into RealNode VERBATIM — see real-node.ts. This file is the public shim.
+import { NativeModules } from "react-native";
 import { Receivers } from "./receivers";
 import { fromByteArray, toByteArray } from "base64-js";
 import { sha256 as sha256hash } from "@noble/hashes/sha2.js";
@@ -52,7 +53,6 @@ export function shardFor(contentTopic: string, count = 8): number {
 // cluster-2 config and never meshes — "existing connections persist, new ones fail".
 // logos.test stays on cluster 2, which keeps qaku's shard math valid (sha256("qaku"+"1")
 // % 8 = shard 0). Preset + entryNodes must stay in lockstep with qaku_core (C++ desktop).
-const FLEET_PRESET = "logos.test";
 
 // Kernel operating mode. "Edge" = client-only (filter-subscribe + lightpush-publish, no
 // shard relay, no discovery): lighter on battery/data and works on mobile AND WiFi — the
@@ -64,13 +64,21 @@ let NODE_MODE: NodeMode = "Edge";
 export function setNodeMode(m: NodeMode) { NODE_MODE = m === "Edge" ? "Edge" : "Core"; }
 export function getNodeMode(): NodeMode { return NODE_MODE; }
 
+// RLN proofs made on the phone (loam-transport ADR 0024). Opt-in, and only where the native module
+// carries Loam's RLN plugin (LogosMessaging.rlnInstall): it is installed before the node is created,
+// and the node gets rlnDisableValidation so peers sending without proofs (most, today) still get in.
+// Read only at node start.
+let RLN_PROOFS = false;
+export function setRlnProofs(on: boolean) { RLN_PROOFS = !!on; }
+export function getRlnProofs(): boolean { return RLN_PROOFS; }
+
 export const ENTRY_NODES: string[] = [
-  "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmQ9X2xDfPG3uL77V9piYDhjq14JhKCtcmNYsTMKNqrKCj",
-  "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmB8NYprrfQrgWVzsJtYWkfjsXbmJEGNMG6othXsQ53BwG",
-  "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF8WtwGPmeGHgYAX2277jHgy5cW9F7zsB8EqUjBZQAZQ3",
-  "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUuXhUW9bdJpzN1kfDziFiUZo4bszTk66cvr7uuyCHXR7",
-  "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmL3oU95jh1BZHozn3uNhx8HEneirgr8M1jEAapzXGDqRF",
-  "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAm28CoBZjpyxsanC8tQpbvZ7bZJnVYuB1EgFzb571qpWsV",
+  "/dns4/node-01.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmN2cCRGr3UWnuvrguHWGPbey2KjCwiCRHE1ELYiPob9uH",
+  "/dns4/node-02.do-ams3.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmPafWwkUdmfNmm9agyNaKhHPkwLKRJx2WzP4YxCtZpsGT",
+  "/dns4/node-01.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmF2zynDrd5N4C3feScpojZy7B7guRcqtVhvynTrmUWqcG",
+  "/dns4/node-02.gc-us-central1-a.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmNaXL7SXLyAyqAPxpBDayVnD9R9S5AyMZUhoK6C2L5uEc",
+  "/dns4/node-01.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmLMrXFsmuf8vB9hffn9DuKmjeY1uTsCjZwDrVyBtcBB45",
+  "/dns4/node-02.ac-cn-hongkong-c.logos.test.status.im/tcp/30303/p2p/16Uiu2HAmUZVardTBhqmmTK6wHUAm3SB66mEv5SdfoKwf2X77wTk9",
 ];
 const SETTLE_MS = 10000;         // KYM SETTLE_MS
 const FILTER_RENEW_MS = 60000;   // KYM FILTER_RENEW_MS
@@ -87,10 +95,15 @@ export type OnStatus = (s: string) => void;
 // Edge drops relay + discv5 (it neither serves the shard nor discovers peers); it publishes
 // via lightpush and receives via filter, leaning on the fleet's Core nodes. Core is the
 // proven RELAY config — no light-client fields (they make waku_new reject → offline).
+//
+// liblogosdelivery v0.41: the "logos.test" preset turns RLN and Mix on, and Mix needs an RLN plugin the
+// phone doesn't have just to start. So the network is spelled out with RLN off, exactly like loam_core's
+// nodeConfig() (the network doesn't require proofs yet).
 function buildConfig(): any {
-  return NODE_MODE === "Edge"
-    ? { mode: "Edge", preset: FLEET_PRESET, entryNodes: ENTRY_NODES, tcpPort: 0 }
-    : { mode: "Core", preset: FLEET_PRESET, relay: true, entryNodes: ENTRY_NODES, tcpPort: 0, discv5Discovery: true };
+  return { mode: NODE_MODE, preset: "", clusterId: 2, numShardsInNetwork: 8, maxMessageSize: "150KiB",
+    discv5Discovery: true, enableKadDiscovery: true, reliabilityEnabled: true,
+    tcpPort: 0, discv5UdpPort: 0, entryNodes: ENTRY_NODES,
+    ...(RLN_PROOFS ? { rlnDisableValidation: true } : {}) };
 }
 
 // KYM payloadCandidates — verbatim. Passed into RealNode so its listener/store stay pure.
@@ -141,7 +154,7 @@ let backend: RealNode | ServiceNode | null = null;
 let shared: SharedDeliveryNode | null = null;
 let tenant: Tenant | null = null;
 function makeReal(): RealNode {
-  return new RealNode({ counters, diag, payloadCandidates, entryNodes: ENTRY_NODES, buildConfig,
+  return new RealNode({ counters, diag, payloadCandidates, entryNodes: ENTRY_NODES, buildConfig, rlnProofs: () => RLN_PROOFS,
     SETTLE_MS, FILTER_RENEW_MS, STORE_PAGE, STORE_TIMEOUT_MS, STORE_MAX_PAGES });
 }
 function wire(b: RealNode | ServiceNode) {
@@ -358,8 +371,24 @@ export function telemetryStatus(): { enabled: boolean; topic?: string; buffered?
 // Publish a sealed payload on a topic (RealNode double-base64s over SDS; ServiceNode forwards to the service).
 // When the BLE mesh bearer is armed, ALSO flood the same sealed bytes to nearby peers — the
 // event log doesn't care which bearer carried a write, and dedup is by event id.
+// Sends per app in the current RLN window (10 min): the app is the content topic's first segment
+// (/<app>/1/<name>/<enc>). Every send costs one message of the phone's RLN quota, shared by all apps.
+let sendEpoch = 0;
+const sendsByApp = new Map<string, number>();
+export function sendCounts(): { epoch: number; byApp: Record<string, number> } {
+  const e = Math.floor(Date.now() / 600_000);
+  if (e !== sendEpoch) { sendEpoch = e; sendsByApp.clear(); }
+  return { epoch: e, byApp: Object.fromEntries(sendsByApp) };
+}
+function countSend(topic: string) {
+  sendCounts();
+  const app = String(topic).split("/")[1] || "?";
+  sendsByApp.set(app, (sendsByApp.get(app) ?? 0) + 1);
+}
+
 export async function publishSealed(topic: string, sealed: Uint8Array): Promise<void> {
   ensure();
+  countSend(topic);
   // The two bearers are INDEPENDENT (that's the point of MultiBearer). Flood the mesh
   // FIRST and swallow its errors, so a Waku failure can't skip it — otherwise a fully
   // offline phone (backend.send throws: node not settled, or lightpush has no peers)
@@ -393,6 +422,7 @@ export async function publishSealed(topic: string, sealed: Uint8Array): Promise<
 export async function publishRaw(topic: string, sealed: Uint8Array): Promise<void> {
   ensure();
   const b = backend as any;
+  countSend(topic);
   try {
     if (b && typeof b.sendRaw === "function") await b.sendRaw(topic, sealed);
     else await backend!.send(topic, sealed);   // no raw path (e.g. ServiceNode) → fall back to the normal send
@@ -531,3 +561,14 @@ export function refreshPeerInfo(): Promise<void> { ensure(); return backend!.ref
 
 // Per-topic plain relay instead of SDS channels (relay-topics.ts): Scala by default.
 export { setTopicMode, isRelayTopic } from "./relay-topics";
+
+// The phone's RLN plugin stats (Loam): proofs made, timing (median/p95/max ms), this epoch's use.
+// {installed:false} where the plugin isn't present or wasn't installed.
+export async function rlnStats(): Promise<any> {
+  const LM = (NativeModules as any).LogosMessaging;
+  if (!LM) return { installed: false, why: "no LogosMessaging native module" };
+  if (typeof LM.rlnStats !== "function") return { installed: false, why: `rlnStats not exported (module has: ${Object.keys(LM).filter((k) => /rln/i.test(k)).join(",") || "no rln methods"})` };
+  let raw = "";
+  try { raw = String(await LM.rlnStats()); return JSON.parse(raw); }
+  catch (e: any) { return { installed: false, unreadable: (raw || String(e?.message ?? e)).slice(0, 400) }; }
+}
