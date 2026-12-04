@@ -18,6 +18,7 @@
 // counter is written to disk (fsync) BEFORE the proof is handed out, and survives restarts.
 
 #include "liblogosdelivery_rln.h"
+const char *logosdelivery_version(void); // liblogosdelivery.h
 #include <android/log.h>
 #include <jni.h>
 #include <pthread.h>
@@ -244,6 +245,11 @@ static void prove(Job *j) {
 
 static void *worker(void *arg) {
   (void)arg;
+  // This thread calls logosdelivery_rln_response, and that allocates on Nim's per-thread heap. A thread
+  // the library has never seen has none: rawAlloc SIGSEGVs on the first reply (Loam 0.0.73 died ~10 s
+  // after start, at the first send; reproduced on desktop v0.41). Any plain API call sets this thread
+  // up first, so make one before the first reply.
+  LOGI("worker on %s", logosdelivery_version());
   // load the circuit off the send path and time it
   char *r = loamrln_init();
   if (r) {
