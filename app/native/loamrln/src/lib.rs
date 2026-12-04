@@ -6,6 +6,7 @@
 //! message-id slots) is the caller's business; nothing here is stored.
 #![allow(dead_code)]
 
+mod chain;
 mod proof;
 mod registry_id;
 
@@ -125,4 +126,20 @@ pub extern "C" fn loamrln_verify(req: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn loamrln_free(s: *mut c_char) {
     if !s.is_null() { unsafe { drop(CString::from_raw(s)); } }
+}
+
+/// The phone's membership from the chain (chain.rs). Request {"op":"accounts",…} → the accounts to read;
+/// {"op":"witness",…} → registered?, state, rate limit, leaf, Merkle path, valid roots. No I/O here: the
+/// app fetches the accounts (sequencer getAccount) and passes their data.actor_states in.
+#[no_mangle]
+pub extern "C" fn loamrln_chain(req: *const c_char) -> *mut c_char {
+    guard(|| {
+        let r = match parse(req) { Ok(v) => v, Err(e) => return err("permanent", e) };
+        let res = match r.get("op").and_then(Value::as_str) {
+            Some("accounts") => chain::accounts(&r),
+            Some("witness") => chain::witness(&r),
+            _ => Err("op: expected accounts or witness".into()),
+        };
+        match res { Ok(v) => out(v), Err(e) => err("permanent", e) }
+    })
 }

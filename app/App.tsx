@@ -6,7 +6,8 @@ import * as Clipboard from "expo-clipboard";
 import { serviceBridgeAvailable, lists, approve, deny, revoke, setCache, setMainSign, hdNamespace, Client } from "./src/lib/service-bridge";
 import { IdentityCard } from "./src/components/IdentityCard";
 import { StorageCard } from "./src/components/StorageCard";
-import { getBootState, onBootState, uiAttached, setMeshForced, setTelemetrySecret, setTelemetryEnabled, dismissCrash, setRlnProofsSetting, Mode } from "./src/lib/boot";
+import { getBootState, onBootState, uiAttached, setMeshForced, setTelemetrySecret, setTelemetryEnabled, dismissCrash, setRlnProofsSetting, checkRlnMembership, Mode } from "./src/lib/boot";
+import type { Membership } from "./src/lib/rln-membership";
 import * as transport from "./src/lib/logos-transport";
 
 // The device-wide shared delivery node runs ONE Loam node in a foreground service; other apps
@@ -33,7 +34,7 @@ export default function App() {
     return () => { off(); detach(); };
   }, []);
 
-  const { status, fg, net, ble, radio, crash, tele, meshForced, teleOn, rln, rlnOn, rlnStarted } = st;
+  const { status, fg, net, ble, radio, crash, tele, meshForced, teleOn, rln, rlnOn, rlnStarted, rlnMember } = st;
   const runningMode = st.nodeMode;   // the mode the node was started with
   const mode: Mode = picked ?? runningMode ?? "Core";
   const teleSecret = secretDraft ?? st.teleSecret;
@@ -90,7 +91,9 @@ export default function App() {
           rln && rln.installed
             ? `[rln] identity:${rln.identity} proofs:${rln.proofs} errors:${rln.errors} exhausted:${rln.exhausted} init:${rln.initMs}ms` +
               `\n  prove ms: median ${rln.medianMs ?? "-"}  p95 ${rln.p95Ms ?? "-"}  min ${rln.minMs ?? "-"}  max ${rln.maxMs}  mean ${rln.meanMs}  last ${rln.lastMs}  (last ${rln.window ?? 0})` +
-              `\n  epoch ${rln.epoch?.index}: used ${rln.epoch?.used}/${rln.rateLimit}  queueMax:${rln.queueMax}${rln.lastError ? "  lastError: " + rln.lastError : ""}`
+              `\n  epoch ${rln.epoch?.index}: used ${rln.epoch?.used}/${rln.rateLimit}  queueMax:${rln.queueMax}${rln.lastError ? "  lastError: " + rln.lastError : ""}` +
+              `\n  commitment ${rln.commitmentFull ?? rln.commitment}` +
+              `\n  membership: ${memberLine(rlnMember)}  plugin: leaf ${rln.membership?.leaf ?? "-"} ${rln.membership?.state || "-"} root ${rln.membership?.root || "-"}`
             : `[rln] ${rln && rln.unreadable ? "stats unreadable: " + rln.unreadable : rlnStarted ? "plugin not installed" + (rln && rln.why ? " — " + rln.why : "") : "off on this phone"}  install: ${(globalThis as any).__loamRlnInstall ?? "not tried"}`,
           (() => { const c = transport.sendCounts(); const e = Object.entries(c.byApp).sort((a, b) => b[1] - a[1]); return `[sends this window] ${e.length ? e.map(([a, n]) => a + ":" + n).join("  ") : "none"}`; })(),
         ].join("\n");
@@ -102,7 +105,7 @@ export default function App() {
       </TouchableOpacity>
 
       <Text style={s.label}>SPAM PROTECTION (RLN)</Text>
-      <RlnCard rln={rln} on={rlnOn} started={rlnStarted} />
+      <RlnCard rln={rln} on={rlnOn} started={rlnStarted} member={rlnMember} />
 
       <Text style={s.label}>IDENTITY</Text>
       <IdentityCard />
@@ -289,7 +292,27 @@ export default function App() {
 // Loam design language — the warm "soil & sprout" palette from vpavlin.github.io/loam.
 // The phone's RLN: this window's use of the shared limit, and how long a proof takes here (ADR 0024).
 function mmss(sec: number) { const v = Math.max(0, Math.floor(sec || 0)); return `${Math.floor(v / 60)}:${String(v % 60).padStart(2, "0")}`; }
-function RlnCard({ rln, on, started }: { rln: any; on: boolean; started: boolean }) {
+function memberLine(m: Membership): string {
+  const ago = (t?: number) => (t ? `${Math.round((Date.now() - t) / 1000)}s ago` : "never");
+  const hub = m.hub ? `  hub: ${m.hub.state}${m.hub.kind ? "/" + m.hub.kind : ""}${m.hub.error ? " — " + m.hub.error : ""} (${ago(m.hub.atMs)})` : "";
+  const leaf = m.leaf != null ? ` leaf ${m.leaf} of ${m.members}` : "";
+  const until = m.expiresMs ? ` until ${new Date(m.expiresMs).toISOString().slice(0, 10)}` : "";
+  return `${m.phase}${leaf}${m.state ? " " + m.state : ""}${until}${m.detail ? " — " + m.detail : ""}  checked ${ago(m.checkedMs)}  asked ${ago(m.askedMs)}${hub}`;
+}
+// What the membership card line says, in words.
+function memberText(m: Membership | undefined): string {
+  if (!m) return "";
+  switch (m.phase) {
+    case "registered": return `Registered member #${m.leaf} · valid until ${m.expiresMs ? new Date(m.expiresMs).toLocaleDateString() : "?"}${m.state === "grace_period" ? " (grace period)" : ""}`;
+    case "asking": return m.hub && m.hub.state === "failed" ? `Not registered yet · the hub couldn't: ${m.hub.error || m.hub.kind}` : "Not registered yet · asked a hub to register this phone (takes a few minutes)";
+    case "not registered": return "Not registered yet";
+    case "expired": return "Membership expired";
+    case "error": return `Couldn't read the membership: ${m.detail}`;
+    case "checking": return "Checking the membership…";
+    default: return "";
+  }
+}
+function RlnCard({ rln, on, started, member }: { rln: any; on: boolean; started: boolean; member?: Membership }) {
   const [now, setNow] = useState(Date.now());
   const [at, setAt] = useState(Date.now());
   useEffect(() => { setAt(Date.now()); }, [rln]);
@@ -317,6 +340,11 @@ function RlnCard({ rln, on, started }: { rln: any; on: boolean; started: boolean
           <Text style={s.bStats}>{rln.proofs ? `Proof: ${rln.medianMs} ms typical, ${rln.p95Ms} ms slow (p95), ${rln.maxMs} ms worst · ${rln.proofs} made` : "No proofs yet — they're made when an app sends."}</Text>
         </>
       ) : null}
+      {started && rln && rln.installed && member ? (
+        <TouchableOpacity onPress={() => checkRlnMembership()}>
+          <Text style={[s.bStats, member.phase === "registered" ? { color: C.sprout } : null]}>{memberText(member) || "Membership: not checked yet"} · tap to check</Text>
+        </TouchableOpacity>
+      ) : null}
       <View style={s.ctrlRow}>
         <Text style={s.ctrlLabel}>Make proofs on this phone</Text>
         <Switch value={on} onValueChange={(v) => { void setRlnProofsSetting(v); }} />
@@ -328,7 +356,9 @@ function RlnCard({ rln, on, started }: { rln: any; on: boolean; started: boolean
       ) : null}
       <Text style={s.why}>
         Every message on the Logos network will need a proof that its sender stays within a limit; all apps on this phone share it.
-        {rln && rln.installed ? " This build uses a TEST identity that isn't registered yet — the proofs are real work (that's what the timing measures), but the network doesn't check them yet." : ""}
+        {rln && rln.installed ? (member && member.phase === "registered"
+          ? " This phone's identity is registered in the network's registry; the secret never leaves the phone. The network doesn't check proofs yet."
+          : " Until this phone's identity is registered, proofs are made against an empty tree. A hub asks the network to register it (free); nothing secret leaves the phone.") : ""}
       </Text>
     </View>
   );

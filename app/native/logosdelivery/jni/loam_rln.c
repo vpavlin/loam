@@ -7,11 +7,12 @@
 //                                             it is not called; answering valid keeps proof-less peers in.
 // The crypto is libloamrln.so (logos-rln-module's stateless zerokit 3.0 engine, depth-10 circuit).
 //
-// STAGE 1 (this file): a LOCAL TEST IDENTITY, generated on the phone and not registered in the
-// registry. Its proofs are well-formed (289 B, verify against their own root) but not against the
-// registry's roots; the network doesn't validate yet, so messages still travel. Stage 1 exists to
-// MEASURE proving on real phones (rlnStats in the copyable Loam stats). Stage 2 swaps in a registered
-// membership: its secret, leaf, Merkle path and the valid roots, served by a helper Loam node.
+// The identity is generated on the phone and never leaves it. Until it is registered (STAGE 1) its
+// proofs are well-formed (289 B) but made against an empty tree, so they don't verify against the
+// registry's roots; the network doesn't validate yet, so messages still travel. STAGE 2 (ADR 0025): a
+// hub asks the network's allocator to register the commitment; the app reads the membership from the
+// chain (rlnChain → libloamrln's chain.rs: leaf, Merkle path, valid roots) and hands it here, and from
+// then on proofs are made against the registry's tree.
 //
 // Message ids: a proof spends slot message_id < rate_limit in its epoch. Reusing a slot in the same
 // epoch with a different message reveals the identity secret (that is how RLN catches spam), so the
@@ -39,6 +40,7 @@ const char *logosdelivery_version(void); // liblogosdelivery.h
 extern char *loamrln_init(void);
 extern char *loamrln_identity(void);
 extern char *loamrln_prove(const char *req);
+extern char *loamrln_chain(const char *req);
 extern void loamrln_free(char *s);
 
 #define EPOCH_SEC 600 // logos.test
@@ -52,6 +54,18 @@ static bool g_installed = false;
 static char g_dir[512];
 static char g_secret[65], g_commitment[65];
 static uint64_t g_allocEpoch = 0, g_allocUsed = 0;
+
+// the registered membership (rlnChain "witness"); g_regLeaf < 0 = not registered (stage 1)
+static int64_t g_regLeaf = -1;
+static int g_regRate = RATE_LIMIT;
+static char g_regPath[TREE_DEPTH * 67 + 8];     // JSON array body: "hex","hex",…
+static char g_regIdx[TREE_DEPTH * 2 + 4];       // 0,1,…
+static char g_regState[16] = "";
+static char g_regRoot[65] = "";
+static int64_t g_regExpiresMs = 0, g_regAtMs = 0;
+static int g_regMembers = 0;
+static char g_regCircuit[5 * 67 + 8];           // the registry's valid roots lifted to the circuit's depth
+static uint64_t g_rootOk = 0, g_rootStale = 0;  // registered proofs whose root was / wasn't in that window
 
 // stats
 #define RING 256
@@ -87,6 +101,23 @@ static double jnum(const char *json, const char *key) {
   return p ? atof(p + strlen(pat)) : 0;
 }
 static bool jok(const char *json) { return strstr(json, "\"ok\":true") != NULL; }
+// body of "key":[ ... ] from libloamrln's own JSON; only hex, quotes, commas and digits pass
+static bool jarr(const char *json, const char *key, char *out, size_t n) {
+  char pat[64];
+  snprintf(pat, sizeof pat, "\"%s\":[", key);
+  const char *p = strstr(json, pat);
+  if (!p) return false;
+  p += strlen(pat);
+  size_t i = 0;
+  for (; p[i] && p[i] != ']'; i++) {
+    char c = p[i];
+    if (i + 1 >= n) return false;
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '"' || c == ',')) return false;
+    out[i] = c;
+  }
+  out[i] = 0;
+  return p[i] == ']';
+}
 static int64_t nowMs(void) {
   struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
   return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
@@ -117,7 +148,7 @@ static bool readFile(const char *name, char *buf, size_t n) {
 // Reserve the next message id in `epoch`, durably. -1 = this epoch's limit is spent. Caller holds g_mu.
 static int64_t reserveSlot(uint64_t epoch) {
   if (epoch != g_allocEpoch) { g_allocEpoch = epoch; g_allocUsed = 0; }
-  if (g_allocUsed >= RATE_LIMIT) return -1;
+  if (g_allocUsed >= (uint64_t)g_regRate) return -1;
   uint64_t id = g_allocUsed;
   char line[64];
   snprintf(line, sizeof line, "%llu %llu\n", (unsigned long long)epoch, (unsigned long long)(id + 1));
@@ -142,8 +173,8 @@ static void cbMembershipState(uint64_t reqId, void *ud) {
   (void)ud;
   char buf[256];
   pthread_mutex_lock(&g_mu);
-  snprintf(buf, sizeof buf, "{\"state\":\"active\",\"membership_hash\":\"%s\",\"leaf_index\":0,\"rate_limit\":%d}",
-           g_commitment, RATE_LIMIT);
+  snprintf(buf, sizeof buf, "{\"state\":\"active\",\"membership_hash\":\"%s\",\"leaf_index\":%lld,\"rate_limit\":%d}",
+           g_commitment, (long long)(g_regLeaf >= 0 ? g_regLeaf : 0), g_regRate);
   pthread_mutex_unlock(&g_mu);
   reply(reqId, buf);
 }
@@ -156,7 +187,7 @@ static void cbEpochQuota(uint64_t reqId, uint64_t ts, void *ud) {
   pthread_mutex_unlock(&g_mu);
   char buf[160];
   snprintf(buf, sizeof buf, "{\"success\":true,\"value\":{\"epoch_index\":%llu,\"rate_limit\":%d,\"remaining\":%llu}}",
-           (unsigned long long)epoch, RATE_LIMIT, (unsigned long long)(used >= RATE_LIMIT ? 0 : RATE_LIMIT - used));
+           (unsigned long long)epoch, g_regRate, (unsigned long long)(used >= (uint64_t)g_regRate ? 0 : g_regRate - used));
   reply(reqId, buf);
 }
 
@@ -188,6 +219,16 @@ static void prove(Job *j) {
   int64_t slot = reserveSlot(epoch);
   char secret[65];
   memcpy(secret, g_secret, sizeof secret);
+  // the registered leaf's path, or (stage 1) alone at leaf 0 of an empty depth-9 tree
+  char path[sizeof g_regPath], idx[sizeof g_regIdx];
+  int rate = g_regRate;
+  if (g_regLeaf >= 0) { memcpy(path, g_regPath, sizeof path); memcpy(idx, g_regIdx, sizeof idx); }
+  else {
+    int n = 0;
+    for (int i = 0; i < TREE_DEPTH; i++)
+      n += snprintf(path + n, sizeof path - n, "%s\"0000000000000000000000000000000000000000000000000000000000000000\"", i ? "," : "");
+    snprintf(idx, sizeof idx, "0,0,0,0,0,0,0,0,0");
+  }
   pthread_mutex_unlock(&g_mu);
   if (slot == -1) {
     pthread_mutex_lock(&g_mu); g_exhausted++; pthread_mutex_unlock(&g_mu);
@@ -201,13 +242,10 @@ static void prove(Job *j) {
   size_t cap = sigLen + 2048;
   char *req = malloc(cap);
   if (!req) { replyErr(j->reqId, "transient", "out of memory"); return; }
-  int n = snprintf(req, cap,
-      "{\"secret\":\"%s\",\"rate_limit\":%d,\"message_id\":%lld,\"depth\":%d,\"path_elements\":[",
-      secret, RATE_LIMIT, (long long)slot, TREE_DEPTH);
-  for (int i = 0; i < TREE_DEPTH; i++)
-    n += snprintf(req + n, cap - n, "%s\"0000000000000000000000000000000000000000000000000000000000000000\"", i ? "," : "");
-  n += snprintf(req + n, cap - n, "],\"path_indices\":[0,0,0,0,0,0,0,0,0],\"signal_hex\":\"%s\",\"epoch\":%llu,\"rln_identifier\":\"%s\"}",
-                j->signal, (unsigned long long)epoch, kRlnIdentifier);
+  snprintf(req, cap,
+      "{\"secret\":\"%s\",\"rate_limit\":%d,\"message_id\":%lld,\"depth\":%d,\"path_elements\":[%s],"
+      "\"path_indices\":[%s],\"signal_hex\":\"%s\",\"epoch\":%llu,\"rln_identifier\":\"%s\"}",
+      secret, rate, (long long)slot, TREE_DEPTH, path, idx, j->signal, (unsigned long long)epoch, kRlnIdentifier);
   memset(secret, 0, sizeof secret);
 
   char *r = loamrln_prove(req);
@@ -233,9 +271,12 @@ static void prove(Job *j) {
   }
   double ms = jnum(r, "ms");
   static char proofHex[700];
+  char root[65];
   jstr(r, "proof_canonical", proofHex, sizeof proofHex);
+  jstr(r, "root", root, sizeof root);
   loamrln_free(r);
   pthread_mutex_lock(&g_mu);
+  if (g_regLeaf >= 0 && root[0]) { if (strstr(g_regCircuit, root)) g_rootOk++; else g_rootStale++; }
   g_ms[g_proofs % RING] = ms;
   g_proofs++;
   g_lastMs = ms;
@@ -320,13 +361,59 @@ JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_nativeRl
   return (*env)->NewStringUTF(env, buf);
 }
 
+// The membership from the chain (ADR 0025): pass the request through to libloamrln's chain.rs. A
+// "witness" answer for THIS phone's commitment that says registered (not expired) becomes the path
+// every following proof uses; anything else leaves the current one. Returns libloamrln's answer.
+JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_nativeRlnChain(JNIEnv *env, jobject thiz, jstring jreq) {
+  (void)thiz;
+  const char *req = (*env)->GetStringUTFChars(env, jreq, 0);
+  bool isWitness = strstr(req, "\"op\":\"witness\"") != NULL;
+  pthread_mutex_lock(&g_mu);
+  bool mine = g_commitment[0] && strstr(req, g_commitment) != NULL;
+  pthread_mutex_unlock(&g_mu);
+  char *r = loamrln_chain(req);
+  (*env)->ReleaseStringUTFChars(env, jreq, req);
+  if (!r) return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"loamrln_chain returned nothing\"}");
+  if (isWitness && mine && jok(r)) {
+    pthread_mutex_lock(&g_mu);
+    g_regAtMs = nowMs();
+    if (strstr(r, "\"registered\":true")) {
+      char state[16], path[sizeof g_regPath], idx[sizeof g_regIdx], root[65];
+      jstr(r, "state", state, sizeof state);
+      jstr(r, "root", root, sizeof root);
+      int64_t leaf = (int64_t)jnum(r, "leaf_index");
+      int rate = (int)jnum(r, "rate_limit");
+      if (strcmp(state, "expired") != 0 && jarr(r, "path_elements", path, sizeof path) && jarr(r, "path_indices", idx, sizeof idx)
+          && rate > 0 && rate <= 600 && leaf >= 0) {
+        if (g_regLeaf != leaf) LOGI("RLN membership: leaf %lld, rate %d, %s", (long long)leaf, rate, state);
+        g_regLeaf = leaf; g_regRate = rate;
+        memcpy(g_regPath, path, sizeof path); memcpy(g_regIdx, idx, sizeof idx);
+        if (!jarr(r, "circuit_roots", g_regCircuit, sizeof g_regCircuit)) g_regCircuit[0] = 0;
+        snprintf(g_regRoot, sizeof g_regRoot, "%s", root);
+        g_regExpiresMs = (int64_t)jnum(r, "expires_ms");
+        g_regMembers = (int)jnum(r, "members");
+      } else {
+        g_regLeaf = -1; g_regRate = RATE_LIMIT;   // expired or unusable: back to the unregistered identity
+      }
+      snprintf(g_regState, sizeof g_regState, "%s", state);
+    } else {
+      g_regLeaf = -1; g_regRate = RATE_LIMIT;
+      snprintf(g_regState, sizeof g_regState, "none");
+    }
+    pthread_mutex_unlock(&g_mu);
+  }
+  jstring out = (*env)->NewStringUTF(env, r);
+  loamrln_free(r);
+  return out;
+}
+
 static int cmpd(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 
 // Stats for the copyable Loam stats / the RLN card.
 JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_nativeRlnStats(JNIEnv *env, jobject thiz) {
   (void)thiz;
   static double s[RING];
-  char buf[1024];
+  char buf[1600];
   pthread_mutex_lock(&g_mu);
   if (!g_installed) { pthread_mutex_unlock(&g_mu); return (*env)->NewStringUTF(env, g_dir[0] ? "{\"installed\":false,\"why\":\"rlnInstall ran but set_plugin refused\"}" : "{\"installed\":false,\"why\":\"rlnInstall never ran in this process\"}"); }
   int n = g_proofs < RING ? (int)g_proofs : RING;
@@ -335,12 +422,16 @@ JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_nativeRl
   uint64_t used = epochNow == g_allocEpoch ? g_allocUsed : 0;
   int64_t endsIn = (int64_t)((epochNow + 1) * EPOCH_SEC) - nowMs() / 1000;
   snprintf(buf, sizeof buf,
-      "{\"installed\":true,\"identity\":\"test (unregistered)\",\"commitment\":\"%.16s\",\"rateLimit\":%d,"
+      "{\"installed\":true,\"identity\":\"%s\",\"commitment\":\"%.16s\",\"commitmentFull\":\"%s\",\"rateLimit\":%d,"
+      "\"membership\":{\"registered\":%s,\"leaf\":%lld,\"state\":\"%s\",\"expiresMs\":%lld,\"checkedMs\":%lld,\"members\":%d,\"root\":\"%.16s\",\"rootOk\":%llu,\"rootStale\":%llu},"
       "\"epoch\":{\"index\":%llu,\"used\":%llu,\"remaining\":%llu,\"endsInSec\":%lld},"
       "\"proofs\":%llu,\"errors\":%llu,\"exhausted\":%llu,\"validates\":%llu,\"initMs\":%.0f,\"lastMs\":%.0f,"
       "\"meanMs\":%.0f,\"maxMs\":%.0f,\"queueMax\":%d,\"lastError\":\"%s\"",
-      g_commitment, RATE_LIMIT, (unsigned long long)epochNow, (unsigned long long)used,
-      (unsigned long long)(used >= RATE_LIMIT ? 0 : RATE_LIMIT - used), (long long)endsIn,
+      g_regLeaf >= 0 ? "registered" : "test (unregistered)", g_commitment, g_commitment, g_regRate,
+      g_regLeaf >= 0 ? "true" : "false", (long long)g_regLeaf, g_regState, (long long)g_regExpiresMs, (long long)g_regAtMs,
+      g_regMembers, g_regRoot, (unsigned long long)g_rootOk, (unsigned long long)g_rootStale,
+      (unsigned long long)epochNow, (unsigned long long)used,
+      (unsigned long long)(used >= (uint64_t)g_regRate ? 0 : g_regRate - used), (long long)endsIn,
       (unsigned long long)g_proofs, (unsigned long long)g_errors, (unsigned long long)g_exhausted,
       (unsigned long long)g_validates, g_initMs, g_lastMs, g_proofs ? g_sumMs / g_proofs : 0, g_maxMs, g_maxQueued,
       g_lastError);
