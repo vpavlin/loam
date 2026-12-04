@@ -10,4 +10,5 @@ export CC_aarch64_linux_android=$TC/${TRIPLE}${API}-clang
 export AR_aarch64_linux_android=$TC/llvm-ar
 cargo build --release --lib --target $TRIPLE -j 3
 cp target/$TRIPLE/release/libloamrln.so ../logosdelivery/arm64-v8a/libloamrln.so
+readelf -d ../logosdelivery/arm64-v8a/libloamrln.so | grep SONAME
 readelf -lW ../logosdelivery/arm64-v8a/libloamrln.so | awk '/LOAD/{print "LOAD align", $NF}' | sort -u
