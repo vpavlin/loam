@@ -371,8 +371,24 @@ export function telemetryStatus(): { enabled: boolean; topic?: string; buffered?
 // Publish a sealed payload on a topic (RealNode double-base64s over SDS; ServiceNode forwards to the service).
 // When the BLE mesh bearer is armed, ALSO flood the same sealed bytes to nearby peers — the
 // event log doesn't care which bearer carried a write, and dedup is by event id.
+// Sends per app in the current RLN window (10 min): the app is the content topic's first segment
+// (/<app>/1/<name>/<enc>). Every send costs one message of the phone's RLN quota, shared by all apps.
+let sendEpoch = 0;
+const sendsByApp = new Map<string, number>();
+export function sendCounts(): { epoch: number; byApp: Record<string, number> } {
+  const e = Math.floor(Date.now() / 600_000);
+  if (e !== sendEpoch) { sendEpoch = e; sendsByApp.clear(); }
+  return { epoch: e, byApp: Object.fromEntries(sendsByApp) };
+}
+function countSend(topic: string) {
+  sendCounts();
+  const app = String(topic).split("/")[1] || "?";
+  sendsByApp.set(app, (sendsByApp.get(app) ?? 0) + 1);
+}
+
 export async function publishSealed(topic: string, sealed: Uint8Array): Promise<void> {
   ensure();
+  countSend(topic);
   // The two bearers are INDEPENDENT (that's the point of MultiBearer). Flood the mesh
   // FIRST and swallow its errors, so a Waku failure can't skip it — otherwise a fully
   // offline phone (backend.send throws: node not settled, or lightpush has no peers)
@@ -406,6 +422,7 @@ export async function publishSealed(topic: string, sealed: Uint8Array): Promise<
 export async function publishRaw(topic: string, sealed: Uint8Array): Promise<void> {
   ensure();
   const b = backend as any;
+  countSend(topic);
   try {
     if (b && typeof b.sendRaw === "function") await b.sendRaw(topic, sealed);
     else await backend!.send(topic, sealed);   // no raw path (e.g. ServiceNode) → fall back to the normal send

@@ -92,6 +92,7 @@ export default function App() {
               `\n  prove ms: median ${rln.medianMs ?? "-"}  p95 ${rln.p95Ms ?? "-"}  min ${rln.minMs ?? "-"}  max ${rln.maxMs}  mean ${rln.meanMs}  last ${rln.lastMs}  (last ${rln.window ?? 0})` +
               `\n  epoch ${rln.epoch?.index}: used ${rln.epoch?.used}/${rln.rateLimit}  queueMax:${rln.queueMax}${rln.lastError ? "  lastError: " + rln.lastError : ""}`
             : `[rln] ${rln && rln.unreadable ? "stats unreadable: " + rln.unreadable : rlnStarted ? "plugin not installed" + (rln && rln.why ? " — " + rln.why : "") : "off on this phone"}  install: ${(globalThis as any).__loamRlnInstall ?? "not tried"}`,
+          (() => { const c = transport.sendCounts(); const e = Object.entries(c.byApp).sort((a, b) => b[1] - a[1]); return `[sends this window] ${e.length ? e.map(([a, n]) => a + ":" + n).join("  ") : "none"}`; })(),
         ].join("\n");
         try { await Clipboard.setStringAsync(dump); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* */ }
       }}>
