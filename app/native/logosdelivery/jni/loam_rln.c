@@ -7,9 +7,8 @@
 //                                             it is not called; answering valid keeps proof-less peers in.
 // The crypto is libloamrln.so (logos-rln-module's stateless zerokit 3.0 engine, depth-10 circuit).
 //
-// The identity is generated on the phone and never leaves it. Until it is registered (STAGE 1) its
-// proofs are well-formed (289 B) but made against an empty tree, so they don't verify against the
-// registry's roots; the network doesn't validate yet, so messages still travel. STAGE 2 (ADR 0025): a
+// The identity is generated on the phone and never leaves it. Until it is registered the plugin is NOT
+// mounted and sends go without proofs (a proof against an empty tree is work nobody accepts). ADR 0025: a
 // hub asks the network's allocator to register the commitment; the app reads the membership from the
 // chain (rlnChain → libloamrln's chain.rs: leaf, Merkle path, valid roots) and hands it here, and from
 // then on proofs are made against the registry's tree.
@@ -50,7 +49,8 @@ static const char *kRlnIdentifier = "5e269b6a19fce081f5808b13442dcbc3522197638dd
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-static bool g_installed = false;
+static bool g_installed = false;   // identity loaded (rlnInstall ran)
+static bool g_proving = false;     // the plugin is mounted: only with a registered membership (see rlnInstall)
 static char g_dir[512];
 static char g_secret[65], g_commitment[65];
 static uint64_t g_allocEpoch = 0, g_allocUsed = 0;
@@ -322,6 +322,37 @@ static void *worker(void *arg) {
 
 // ---- JNI ----------------------------------------------------------------------------------------
 
+// Take a libloamrln "witness" answer as this phone's membership. Caller holds g_mu. True = registered and
+// usable (not expired, path well-formed).
+static bool applyWitness(const char *r) {
+  g_regAtMs = nowMs();
+  if (!strstr(r, "\"registered\":true")) {
+    g_regLeaf = -1; g_regRate = RATE_LIMIT;
+    snprintf(g_regState, sizeof g_regState, "none");
+    return false;
+  }
+  char state[16], path[sizeof g_regPath], idx[sizeof g_regIdx], root[65];
+  jstr(r, "state", state, sizeof state);
+  jstr(r, "root", root, sizeof root);
+  int64_t leaf = (int64_t)jnum(r, "leaf_index");
+  int rate = (int)jnum(r, "rate_limit");
+  int64_t expires = (int64_t)jnum(r, "expires_ms");
+  snprintf(g_regState, sizeof g_regState, "%s", state);
+  if (strcmp(state, "expired") == 0 || (expires > 0 && nowMs() >= expires) || !jarr(r, "path_elements", path, sizeof path)
+      || !jarr(r, "path_indices", idx, sizeof idx) || rate <= 0 || rate > 600 || leaf < 0) {
+    g_regLeaf = -1; g_regRate = RATE_LIMIT;
+    return false;
+  }
+  if (g_regLeaf != leaf) LOGI("RLN membership: leaf %lld, rate %d, %s", (long long)leaf, rate, state);
+  g_regLeaf = leaf; g_regRate = rate;
+  memcpy(g_regPath, path, sizeof path); memcpy(g_regIdx, idx, sizeof idx);
+  if (!jarr(r, "circuit_roots", g_regCircuit, sizeof g_regCircuit)) g_regCircuit[0] = 0;
+  snprintf(g_regRoot, sizeof g_regRoot, "%s", root);
+  g_regExpiresMs = expires;
+  g_regMembers = (int)jnum(r, "members");
+  return true;
+}
+
 static const LogosDeliveryRlnPlugin kPlugin = { cbMembershipState, cbEpochQuota, cbGenerate, cbValidate };
 
 // Install the plugin. MUST run before wakuNew (the library picks RLN at node creation). `dir` = the
@@ -349,15 +380,27 @@ JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_nativeRl
     unsigned long long e = 0, u = 0;
     if (sscanf(buf, "%llu %llu", &e, &u) == 2) { g_allocEpoch = e; g_allocUsed = u; }
   }
-  pthread_t t;
-  if (pthread_create(&t, NULL, worker, NULL) != 0) { pthread_mutex_unlock(&g_mu); return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"thread\"}"); }
-  pthread_detach(t);
-  int rc = logosdelivery_rln_set_plugin(&kPlugin, NULL);
-  g_installed = rc == 0;
+  g_installed = true;
   g_installedAt = nowMs();
+  // Proofs only with a REGISTERED membership: a proof against an empty tree is work nobody accepts. Once
+  // mounted the node asks for a proof on every send and a refusal fails the send, and the plugin can only
+  // be mounted before the node is made: so mount it now if the last chain read (saved) says registered,
+  // else not at all — sends then go without proofs, and a membership found later applies at the next start.
+  static char wbuf[4096];
+  bool registered = readFile("rln_witness.json", wbuf, sizeof wbuf) && applyWitness(wbuf);
+  memset(wbuf, 0, sizeof wbuf);
+  int rc = 1;
+  if (registered) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, worker, NULL) != 0) { pthread_mutex_unlock(&g_mu); return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"thread\"}"); }
+    pthread_detach(t);
+    rc = logosdelivery_rln_set_plugin(&kPlugin, NULL);
+    g_proving = rc == 0;
+  }
   pthread_mutex_unlock(&g_mu);
-  LOGI("RLN plugin %s (identity %.12s…)", rc == 0 ? "installed" : "REFUSED", g_commitment);
-  snprintf(buf, sizeof buf, "{\"ok\":%s,\"rc\":%d}", rc == 0 ? "true" : "false", rc);
+  LOGI("RLN: identity %.12s…, %s", g_commitment,
+       !registered ? "not registered: no proofs" : rc == 0 ? "registered: plugin mounted" : "registered, but set_plugin REFUSED");
+  snprintf(buf, sizeof buf, "{\"ok\":true,\"registered\":%s,\"proving\":%s,\"rc\":%d}", registered ? "true" : "false", g_proving ? "true" : "false", rc);
   return (*env)->NewStringUTF(env, buf);
 }
 
@@ -376,30 +419,9 @@ JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_nativeRl
   if (!r) return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"loamrln_chain returned nothing\"}");
   if (isWitness && mine && jok(r)) {
     pthread_mutex_lock(&g_mu);
-    g_regAtMs = nowMs();
-    if (strstr(r, "\"registered\":true")) {
-      char state[16], path[sizeof g_regPath], idx[sizeof g_regIdx], root[65];
-      jstr(r, "state", state, sizeof state);
-      jstr(r, "root", root, sizeof root);
-      int64_t leaf = (int64_t)jnum(r, "leaf_index");
-      int rate = (int)jnum(r, "rate_limit");
-      if (strcmp(state, "expired") != 0 && jarr(r, "path_elements", path, sizeof path) && jarr(r, "path_indices", idx, sizeof idx)
-          && rate > 0 && rate <= 600 && leaf >= 0) {
-        if (g_regLeaf != leaf) LOGI("RLN membership: leaf %lld, rate %d, %s", (long long)leaf, rate, state);
-        g_regLeaf = leaf; g_regRate = rate;
-        memcpy(g_regPath, path, sizeof path); memcpy(g_regIdx, idx, sizeof idx);
-        if (!jarr(r, "circuit_roots", g_regCircuit, sizeof g_regCircuit)) g_regCircuit[0] = 0;
-        snprintf(g_regRoot, sizeof g_regRoot, "%s", root);
-        g_regExpiresMs = (int64_t)jnum(r, "expires_ms");
-        g_regMembers = (int)jnum(r, "members");
-      } else {
-        g_regLeaf = -1; g_regRate = RATE_LIMIT;   // expired or unusable: back to the unregistered identity
-      }
-      snprintf(g_regState, sizeof g_regState, "%s", state);
-    } else {
-      g_regLeaf = -1; g_regRate = RATE_LIMIT;
-      snprintf(g_regState, sizeof g_regState, "none");
-    }
+    // saved for the next start, which mounts the plugin only for a registered membership
+    if (applyWitness(r)) { if (!writeFileSync("rln_witness.json", r)) LOGW("could not save the RLN membership"); }
+    else { char path[600]; snprintf(path, sizeof path, "%s/rln_witness.json", g_dir); unlink(path); }
     pthread_mutex_unlock(&g_mu);
   }
   jstring out = (*env)->NewStringUTF(env, r);
@@ -415,19 +437,19 @@ JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_nativeRl
   static double s[RING];
   char buf[1600];
   pthread_mutex_lock(&g_mu);
-  if (!g_installed) { pthread_mutex_unlock(&g_mu); return (*env)->NewStringUTF(env, g_dir[0] ? "{\"installed\":false,\"why\":\"rlnInstall ran but set_plugin refused\"}" : "{\"installed\":false,\"why\":\"rlnInstall never ran in this process\"}"); }
+  if (!g_installed) { pthread_mutex_unlock(&g_mu); return (*env)->NewStringUTF(env, g_dir[0] ? "{\"installed\":false,\"why\":\"rlnInstall ran but the identity could not be loaded\"}" : "{\"installed\":false,\"why\":\"rlnInstall never ran in this process\"}"); }
   int n = g_proofs < RING ? (int)g_proofs : RING;
   memcpy(s, g_ms, sizeof(double) * n);
   uint64_t epochNow = (uint64_t)(nowMs() / 1000) / EPOCH_SEC;
   uint64_t used = epochNow == g_allocEpoch ? g_allocUsed : 0;
   int64_t endsIn = (int64_t)((epochNow + 1) * EPOCH_SEC) - nowMs() / 1000;
   snprintf(buf, sizeof buf,
-      "{\"installed\":true,\"identity\":\"%s\",\"commitment\":\"%.16s\",\"commitmentFull\":\"%s\",\"rateLimit\":%d,"
+      "{\"installed\":true,\"proving\":%s,\"identity\":\"%s\",\"commitment\":\"%.16s\",\"commitmentFull\":\"%s\",\"rateLimit\":%d,"
       "\"membership\":{\"registered\":%s,\"leaf\":%lld,\"state\":\"%s\",\"expiresMs\":%lld,\"checkedMs\":%lld,\"members\":%d,\"root\":\"%.16s\",\"rootOk\":%llu,\"rootStale\":%llu},"
       "\"epoch\":{\"index\":%llu,\"used\":%llu,\"remaining\":%llu,\"endsInSec\":%lld},"
       "\"proofs\":%llu,\"errors\":%llu,\"exhausted\":%llu,\"validates\":%llu,\"initMs\":%.0f,\"lastMs\":%.0f,"
       "\"meanMs\":%.0f,\"maxMs\":%.0f,\"queueMax\":%d,\"lastError\":\"%s\"",
-      g_regLeaf >= 0 ? "registered" : "test (unregistered)", g_commitment, g_commitment, g_regRate,
+      g_proving ? "true" : "false", g_regLeaf >= 0 ? "registered" : "unregistered", g_commitment, g_commitment, g_regRate,
       g_regLeaf >= 0 ? "true" : "false", (long long)g_regLeaf, g_regState, (long long)g_regExpiresMs, (long long)g_regAtMs,
       g_regMembers, g_regRoot, (unsigned long long)g_rootOk, (unsigned long long)g_rootStale,
       (unsigned long long)epochNow, (unsigned long long)used,

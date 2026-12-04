@@ -74,6 +74,8 @@ export default function App() {
 
       {/* overall — tap to copy a full stats dump (on-device bug reports without retyping) */}
       <TouchableOpacity style={s.statusRow} activeOpacity={0.6} onPress={async () => {
+        let sInfo: any = null;
+        try { sInfo = JSON.parse(await (NativeModules as any).LoamStorage?.info?.()); } catch { /* */ }
         const dump = [
           `Loam  ${new Date().toISOString()}`,
           `status: ${status}`,
@@ -96,6 +98,7 @@ export default function App() {
               `\n  membership: ${memberLine(rlnMember)}  plugin: leaf ${rln.membership?.leaf ?? "-"} ${rln.membership?.state || "-"} root ${rln.membership?.root || "-"}`
             : `[rln] ${rln && rln.unreadable ? "stats unreadable: " + rln.unreadable : rlnStarted ? "plugin not installed" + (rln && rln.why ? " — " + rln.why : "") : "off on this phone"}  install: ${(globalThis as any).__loamRlnInstall ?? "not tried"}`,
           (() => { const c = transport.sendCounts(); const e = Object.entries(c.byApp).sort((a, b) => b[1] - a[1]); return `[sends this window] ${e.length ? e.map(([a, n]) => a + ":" + n).join("  ") : "none"}`; })(),
+          storageDump(sInfo),
         ].join("\n");
         try { await Clipboard.setStringAsync(dump); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* */ }
       }}>
@@ -292,6 +295,18 @@ export default function App() {
 // Loam design language — the warm "soil & sprout" palette from vpavlin.github.io/loam.
 // The phone's RLN: this window's use of the shared limit, and how long a proof takes here (ADR 0024).
 function mmss(sec: number) { const v = Math.max(0, Math.floor(sec || 0)); return `${Math.floor(v / 60)}:${String(v % 60).padStart(2, "0")}`; }
+// Loam's Storage for the copyable stats: the node, then each running and recently finished job with what
+// its dials and manifest lookup answered (StorageEngine job notes) — why an app's fetch failed.
+function storageDump(i: any): string {
+  if (!i) return "[storage] no info";
+  const mb = (n: number) => (n / 1048576).toFixed(1);
+  const lines = [`[storage] ${i.enabled === false ? "off" : i.state ?? "?"} running:${!!i.running} online:${!!i.online} cache ${i.cacheFiles ?? 0} files ${mb(i.cacheBytes ?? 0)}/${mb(i.cacheCap ?? 0)} MB${i.nodeError ? " nodeError: " + i.nodeError : ""}`];
+  for (const j of [...(i.jobs ?? []), ...(i.recent ?? [])]) {
+    lines.push(`  …${String(j.cid).slice(-10)} ${j.state} ${mb(j.bytes ?? 0)}/${mb(j.total ?? 0)} MB${j.apps ? " for " + j.apps.join(",") : ""}${j.error ? " — " + j.error : ""}${j.agoS != null ? ` (${j.agoS}s ago)` : ""}${j.restarts ? ` restarts:${j.restarts}` : ""}`);
+    for (const n of j.notes ?? []) lines.push(`      ${n}`);
+  }
+  return lines.join("\n");
+}
 function memberLine(m: Membership): string {
   const ago = (t?: number) => (t ? `${Math.round((Date.now() - t) / 1000)}s ago` : "never");
   const hub = m.hub ? `  hub: ${m.hub.state}${m.hub.kind ? "/" + m.hub.kind : ""}${m.hub.error ? " — " + m.hub.error : ""} (${ago(m.hub.atMs)})` : "";
@@ -303,7 +318,7 @@ function memberLine(m: Membership): string {
 function memberText(m: Membership | undefined): string {
   if (!m) return "";
   switch (m.phase) {
-    case "registered": return `Registered member #${m.leaf} · valid until ${m.expiresMs ? new Date(m.expiresMs).toLocaleDateString() : "?"}${m.state === "grace_period" ? " (grace period)" : ""}`;
+    case "registered": return `Member #${m.leaf} · valid until ${m.expiresMs ? new Date(m.expiresMs).toLocaleDateString() : "?"}${m.state === "grace_period" ? " (grace period)" : ""}`;
     case "asking": return m.hub && m.hub.state === "failed" ? `Not registered yet · the hub couldn't: ${m.hub.error || m.hub.kind}` : "Not registered yet · asked a hub to register this phone (takes a few minutes)";
     case "not registered": return "Not registered yet";
     case "expired": return "Membership expired";
@@ -317,18 +332,21 @@ function RlnCard({ rln, on, started, member }: { rln: any; on: boolean; started:
   const [at, setAt] = useState(Date.now());
   useEffect(() => { setAt(Date.now()); }, [rln]);
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
-  const ep = rln && rln.installed ? rln.epoch : null;
+  const proving = !!(rln && rln.installed && rln.proving);
+  const ep = proving ? rln.epoch : null;
   const limit = (rln && rln.rateLimit) || 100;
   const used = ep ? ep.used : 0;
   const frac = Math.min(1, used / limit);
   const left = ep ? ep.endsInSec - (now - at) / 1000 : 0;
   const barColor = frac >= 1 ? C.red : frac >= 0.8 ? C.amber : C.green;
-  const head = !started ? "Off on this phone" : rln && rln.installed ? "On · proofs made on this phone" : rln && rln.unreadable ? "On · stats unreadable (copy the stats)" : "Not available";
-  const changed = on !== started;
-  return (
+  const head = !started ? "Off on this phone" : proving ? "On · proofs made on this phone"
+    : rln && rln.installed ? (member?.phase === "registered" ? "Registered · restart Loam to start proofs" : "Waiting for a membership · no proofs yet")
+    : rln && rln.unreadable ? "On · stats unreadable (copy the stats)" : "Not available";
+  const needRestart = on !== started || (started && !proving && rln && rln.installed && member?.phase === "registered");
+    return (
     <View style={s.bearer}>
       <View style={s.bHead}>
-        <View style={[s.dot, { backgroundColor: started && rln && rln.installed ? C.green : C.amber }]} />
+        <View style={[s.dot, { backgroundColor: started && proving ? C.green : C.amber }]} />
         <Text style={s.bName}>{head}</Text>
         <View style={{ flex: 1 }} />
         <Text style={s.bState}>{limit} msgs / 10 min</Text>
@@ -349,7 +367,7 @@ function RlnCard({ rln, on, started, member }: { rln: any; on: boolean; started:
         <Text style={s.ctrlLabel}>Make proofs on this phone</Text>
         <Switch value={on} onValueChange={(v) => { void setRlnProofsSetting(v); }} />
       </View>
-      {changed ? (
+      {needRestart ? (
         <TouchableOpacity style={[s.btn, s.allow, { marginTop: 8, alignSelf: "flex-start", paddingHorizontal: 14 }]} onPress={() => { try { (NativeModules as any).LoamMesh?.restartApp?.(); } catch { /* */ } }}>
           <Text style={[s.btnT, { color: "#14100C" }]}>Restart Loam to apply</Text>
         </TouchableOpacity>
@@ -358,7 +376,7 @@ function RlnCard({ rln, on, started, member }: { rln: any; on: boolean; started:
         Every message on the Logos network will need a proof that its sender stays within a limit; all apps on this phone share it.
         {rln && rln.installed ? (member && member.phase === "registered"
           ? " This phone's identity is registered in the network's registry; the secret never leaves the phone. The network doesn't check proofs yet."
-          : " Until this phone's identity is registered, proofs are made against an empty tree. A hub asks the network to register it (free); nothing secret leaves the phone.") : ""}
+          : " Until this phone's identity is registered, messages go without proofs. A hub asks the network to register it (free); nothing secret leaves the phone.") : ""}
       </Text>
     </View>
   );
