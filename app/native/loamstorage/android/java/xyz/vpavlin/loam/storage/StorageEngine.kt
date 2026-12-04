@@ -380,6 +380,17 @@ object StorageEngine {
     for (r in old.shutdownNow()) worker.execute(r)   // queued jobs move over; the blocked thread ends when its call returns
   } }
 
+  // Logos Storage v0.6 has no --network preset: the logos.test bootstrap nodes, as the Basecamp
+  // storage_module ships them (logos-storage-module network-presets.json, 2026-12-04).
+  private val LOGOS_TEST_BOOTSTRAP = listOf(
+    "spr:CiUIAhIhA7UtihCBBJeqGrXgdakMwFq6zKED3cWgWjhlBqTfllcQEgIDARqNAQonACUIAhIhA7UtihCBBJeqGrXgdakMwFq6zKED3cWgWjhlBqTfllcQEI6At9gGGgoKCASygIzOBh-GGlAKTgSygIzOBh-GgYDAAUEDtS2KEIEEl6oateB1qQzAWrrMoQPdxaBaOGUGpN-WVxAHlMr9Swbv-6PvVxgz--Ngf3YMTm62hrmgGbKlyJ6kbipGMEQCIFodSyOWsQCqibYHIHQIpeSks6p-UlQy4_eSsT_pbA9YAiAl6OG1MUOG2Dnpbp6H4H6HMjHrbmWv-F7PJWapwN4Jnw",
+    "spr:CiUIAhIhAwixRoHN4RLnR62fcWIRcpybD54gjg0vfxA7G-muSvtgEgIDARqNAQonACUIAhIhAwixRoHN4RLnR62fcWIRcpybD54gjg0vfxA7G-muSvtgEIqAt9gGGgoKCASB1N0sBh-GGlAKTgSB1N0sBh-GgYDAAUEDCLFGgc3hEudHrZ9xYhFynJsPniCODS9_EDsb6a5K-2BhxgSmCarbeqjQTOGirHr4t9BpcqBZRsSMI3m65-yTaCpGMEQCIAdRMBZlosdMYKW0sgcdSJtOo_NBF_Nh9N7EwSO7wZJmAiBjJ_j2yYtVc6Mx5aCfJ6q90yupDNi2s1BCrn3f9vgotw",
+    "spr:CiUIAhIhA7aM0sHSsXhCvRvl28m1WvcZ2KGQimKrgAh8iEMIPa2REgIDARqNAQonACUIAhIhA7aM0sHSsXhCvRvl28m1WvcZ2KGQimKrgAh8iEMIPa2REPv_ttgGGgoKCAQiRjzJBh-GGlAKTgQiRjzJBh-GgYDAAUEDtozSwdKxeEK9G-XbybVa9xnYoZCKYquACHyIQwg9rZGeRXjq33IIpAIH465YSZxtLVPyw1ef-fVSiyAuK3BERSpGMEQCIGq5zkLTV3ljli2YdnD_eSmdukI66mm3OmobcD8gdNPiAiBBADz01gsae4MhC5H9illRkjpk9SCux5-xLLVzD8M0sg",
+    "spr:CiUIAhIhAoapQCLFC5jeoMjpAjh-wqVTnsLppe8O05uw1exCvOztEgIDARqNAQonACUIAhIhAoapQCLFC5jeoMjpAjh-wqVTnsLppe8O05uw1exCvOztEIGAt9gGGgoKCAQie7b-Bh-GGlAKTgQie7b-Bh-GgYDAAUEChqlAIsULmN6gyOkCOH7CpVOewuml7w7Tm7DV7EK87O0O0YXeKwVYG9pC_a8Ub06EPH1U-C9Nxl5uXZH34IDpdSpGMEQCIBJaA3ey_GAv7PY8cJ1Xb0qCTOs4ttCwEOMPE_OMW4WhAiBDDbb9CXZmi999JcFQsA782SCc8MGwwwOYqs_JH_lOTQ",
+    "spr:CiUIAhIhA9teslW2Lpx3o4Rncwhw5mXDTGw8Q6eKgbKZB1rM6p4SEgIDARqNAQonACUIAhIhA9teslW2Lpx3o4Rncwhw5mXDTGw8Q6eKgbKZB1rM6p4SEKKAt9gGGgoKCAQvTKi6Bh-GGlAKTgQvTKi6Bh-GgYDAAUED216yVbYunHejhGdzCHDmZcNMbDxDp4qBspkHWszqnhLiB-qr1bIG843CKoGX-O2nENuP8FeRGwUW02OqtHdCSypHMEUCIQDwwUpnXtK-q27BpT-ovsVLzYrne6dWnYeb9qB4h907TwIgISa9i1GiOPX1YUjE8i1benJbppA8revxftCs_oypA3Y",
+    "spr:CiUIAhIhAhBfO86F6lK4ptIezkvT9y1R4ZYHiEY-VkEr6kccm1mnEgIDARqNAQonACUIAhIhAhBfO86F6lK4ptIezkvT9y1R4ZYHiEY-VkEr6kccm1mnEJ2At9gGGgoKCAQvTLKkBh-GGlAKTgQvTLKkBh-GgYDAAUECEF87zoXqUrim0h7OS9P3LVHhlgeIRj5WQSvqRxybWadgXyMj_y3X5OPnblU0abCdjchrnTlHpnHY1SrkuvkIDCpGMEQCIDvQ73yUzYFxdNcKB64fusDyHFCEb-WvHQPu-aOG0d25AiB3astyiJ41iiXzCBWU5p3QylVt4KwiWU-FtUjAxFMOLg"
+  )
+
   // ── the node: started once per process, never restarted in-process ─────────────────────────────
   // The shared node's bootstrap is never taken from an app (audit L-7): apps' peers are only dialled
   // for their own job (storageConnect above).
@@ -390,8 +401,9 @@ object StorageEngine {
       StorageNative.load()
       StorageNative.storageSetup()
       nodeDir().deleteRecursively(); nodeDir().mkdirs()   // scratch: see the class comment
+      val boot = org.json.JSONArray(); for (spr in LOGOS_TEST_BOOTSTRAP) boot.put(spr)
       val cfg = JSONObject().put("log-level", "WARN").put("data-dir", nodeDir().absolutePath)
-        .put("network", "logos.test")
+        .put("bootstrap-node", boot)
       val c = StorageNative.storageNew(cfg.toString())
       if (c == 0L) { nodeError = "storage_new failed"; return null }
       val r = JSONObject(StorageNative.storageStart(c))

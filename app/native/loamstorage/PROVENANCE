@@ -1,18 +1,17 @@
-# Backpack's Logos Storage libraries — see docs/adr/0005-phone-libstorage.md.
-source      logos-storage-nim d82d0d39 (PR #1540: download swarms from DHT providers)
-            + cherry-pick a2a353e (libStorageAndroid build task)
-            + presence fix for connect()ed peers = vpavlin/nim-codex perf/admit-window-presence d7c9c28
-            + cancel stops the network download (6f624e4)
-            + storage_disconnect_all, called after a network change (13df63f)
-              (worktree ~/work/lsn-1540, HEAD 13df63f, branch vpavlin/nim-codex perf/admit-window-presence)
-patch       patches/nim-libp2p/0001-tcp-dial-bind-same-family.patch
-build       CPU=arm64 ABIDIR=arm64-v8a NDK_CLANG=<ndk>/aarch64-linux-android30-clang NDK_CLANGXX=<…>-clang++ \
-              ./env.sh nim libStorageAndroid build.nims  (NDK 27.1.12297006); llvm-strip --strip-debug
-            CPU=amd64 ABIDIR=x86_64 … (emulator tests only, BACKPACK_EMU=1)
-sha256      afa7f1f3fb71d1f8  arm64-v8a/libstorage.so
-sha256      aa623075b5107a99  arm64-v8a/liblogos_storage_jni.so
-sha256      58f8df82e2f5fa4c  x86_64/libstorage.so (OLD: before 13df63f, no storage_disconnect_all; rebuild before an emulator build)
-history     2026-09-28 Scala's prebuilt (6af2049) crashed in storage_fetch on arm64; 2026-10-22 rebuilt
-            6af2049 (no crash, but multi-block downloads stalled); now PR #1540.
-            2026-11-01 (Loam 0.0.65) + presence fix: peers added with connect() were never asked what they
-            hold, so each 128 KiB batch waited for its own want-have and often a 2 s retry (64-250 KB/s).
+# Loam's Logos Storage libraries (libstorage v0.6, the new network) — see loam-transport ADR 0020.
+source      logos-storage-nim v0.6.0 (e614fea, nim-ffi C API, libp2p 2.5 + Mix network)
+            + presence window for user-connected peers (port of d7c9c28)
+            + Android arm64 build task, storage_disconnect_all, cancel stops the network download
+              (ports of 1c6b08b, 13df63f, 6f624e4)
+            = vpavlin/nim-codex android/v0.6.0 383ccbd (worktree ~/work/lsn-060)
+deps        nimble.lock, laid out by ~/work/tools/nimbledeps-from-lock.py (what nix/default.nix does)
+build       nim = nim-unwrapped 2.2.14 from the repo's flake (the wrapped one forces gcc):
+            CPU=arm64 ABIDIR=arm64-v8a NDK_CLANG=<ndk>/aarch64-linux-android30-clang NDK_CLANGXX=<…>-clang++ \
+              nim libStorageAndroid build.nims   (NDK 27.1.12297006); llvm-strip --strip-debug
+            jni/generated/* = library/generated of that build; jni/tinycbor = nim-ffi's vendored TinyCBOR
+config      no network preset in v0.6: StorageEngine passes the logos.test bootstrap SPRs
+            (logos-storage-module network-presets.json)
+sha256      0e05cdd779120785  arm64-v8a/libstorage.so
+sha256      0dbcdba916738756  arm64-v8a/liblogos_storage_jni.so
+history     until Loam 0.0.81: logos-storage-nim d82d0d39 (PR #1540, old network). The VPS hub moved to
+            v0.6.0 on 2026-12-01, so the old library could no longer find its files through the DHT.

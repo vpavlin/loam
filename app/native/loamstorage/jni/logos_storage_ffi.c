@@ -1,13 +1,14 @@
-// logos_storage_ffi.c — JNI glue bridging the callback-based libstorage (Codex) C FFI to the
-// scala RN module (xyz.vpavlin.scalastorage.LogosStorageModule). Mirrors the liblogosdelivery JNI
-// bridge, but libstorage's calls are ASYNC (results arrive via StorageCallback), so each wrapped
-// call blocks on a pthread-cond Resp until the terminal callback, then returns — the exact pattern
-// the upstream C harness (tests/cbindings/storage.c) uses and that proves out on the host.
+// logos_storage_ffi.c — JNI glue between the Loam app's storage service (xyz.vpavlin.loam.storage.
+// StorageNative, or Backpack's RN module) and libstorage v0.6 (logos-storage-nim v0.6.0, nim-ffi).
 //
-// Each wrapped call returns a jstring JSON result: {"ok":true,"msg":"..."} or {"ok":false,"err":"..."}.
-// storageNew returns the node ptr as a jlong (0 = failure). storageVersion is synchronous (char*).
-// Fetch-only surface: new/start/stop/close/destroy, connect, spr/debug/version, exists/fetch,
-// download_init/download_stream. (No upload — phones fetch; desktops/crib replicate. ADR 0017.)
+// libstorage v0.6 is asynchronous: every storage_ctx_* call encodes its arguments, queues them for
+// the library's worker thread and returns; the answer arrives on a reply callback. The Kotlin side
+// expects blocking calls, so each wrapper waits on a pthread condition for the terminal reply, the
+// same pattern as before v0.6 and as the Basecamp storage_module (syncCall).
+//
+// Every wrapper returns a JSON jstring: {"ok":true,"msg":"..."} or {"ok":false,"err":"..."}.
+// storageNew returns the context pointer as a jlong (0 = failure). Fetch-only surface (phones fetch,
+// desktops and hubs replicate: ADR 0017).
 #include <jni.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -26,11 +27,12 @@
 #define JNIFN__(p, n) JNIFN_(p, n)
 #define JNIFN(n) JNIFN__(JNI_CLASS_PREFIX, n)
 
-// The generated Nim entrypoint; must run once before storage_new (sets up the GC + threads).
-extern void libstorageNimMain(void);
+#ifndef NIMFFI_RET_STALE_WARN
+#define NIMFFI_RET_STALE_WARN 3
+#endif
 
-#define RESP_TIMEOUT_MS 600000  // 10 min: a slow start/fetch must finish, not be retried (a 2nd start aborts libstorage)
-#define SHORT_TIMEOUT_MS 30000  // connect/cancel/delete: one bad peer must not block the storage thread (audit BP-12/16)
+#define RESP_TIMEOUT_MS 600000  // 10 min: a slow start/fetch must finish, not be retried
+#define SHORT_TIMEOUT_MS 30000  // connect/cancel/delete: one bad peer must not block the caller (audit BP-12/16)
 #define OOM_JSON "{\"ok\":false,\"err\":\"out of memory\"}"
 
 typedef struct {
@@ -38,8 +40,9 @@ typedef struct {
     pthread_cond_t cond;
     int done;
     int ret;
-    char *msg;   // terminal message (CID, spr json, "true"/"false", error text, …)
-    int abandoned; // the caller timed out and returned; the (late) terminal callback frees the Resp
+    char *msg;        // the reply (CID, SPR, JSON, "true"/"false") or the error text
+    StorageCtx *ctx;  // storage_ctx_create's answer
+    int abandoned;    // the caller timed out and returned; the late callback frees the Resp
 } Resp;
 
 static Resp *resp_alloc(void) {
@@ -47,9 +50,7 @@ static Resp *resp_alloc(void) {
     if (!r) return NULL;
     pthread_mutex_init(&r->mutex, NULL);
     pthread_cond_init(&r->cond, NULL);
-    r->done = 0;
     r->ret = -1;
-    r->msg = NULL;
     return r;
 }
 
@@ -61,27 +62,42 @@ static void resp_free(Resp *r) {
     free(r);
 }
 
-// StorageCallback: ret ∈ RET_OK/RET_ERR/RET_PROGRESS. We only complete on a terminal (non-progress)
-// callback, copying msg. Progress callbacks are ignored (a fetch-client needs the final result).
-static void storage_cb(int ret, const char *msg, size_t len, void *userData) {
-    Resp *r = (Resp *)userData;
-    if (!r) return;
-    if (ret == RET_PROGRESS) return;  // intermediate; wait for the terminal callback
+// Record a terminal answer (copying the text: the binding's strings live only during the callback).
+// Returns 0 when the caller has gone (and the Resp was freed here).
+static int resp_complete(Resp *r, int ret, const char *text, StorageCtx *ctx) {
     pthread_mutex_lock(&r->mutex);
     if (r->abandoned) {               // nobody waits any more: we own it now (no use-after-free)
         pthread_mutex_unlock(&r->mutex);
         resp_free(r);
-        return;
+        return 0;
     }
     if (r->msg) { free(r->msg); r->msg = NULL; }
-    if (msg && len > 0) {
-        r->msg = (char *)malloc(len + 1);
-        if (r->msg) { memcpy(r->msg, msg, len); r->msg[len] = '\0'; }
-    }
+    if (text) r->msg = strdup(text);
+    r->ctx = ctx;
     r->ret = ret;
     r->done = 1;
     pthread_cond_signal(&r->cond);
     pthread_mutex_unlock(&r->mutex);
+    return 1;
+}
+
+// StorageStrReplyFn. RET_OK carries `reply` (may be NULL for an empty answer); RET_ERR carries
+// `errMsg`. NIMFFI_RET_STALE_WARN is a 5 s "still running" ping: not terminal, ignored.
+static void str_reply(int errCode, const char *const *reply, const char *errMsg, void *userData) {
+    Resp *r = (Resp *)userData;
+    if (!r || errCode == NIMFFI_RET_STALE_WARN) return;
+    const char *text = errCode == RET_OK ? (reply && *reply ? *reply : "") : (errMsg ? errMsg : "error");
+    resp_complete(r, errCode == RET_OK ? RET_OK : RET_ERR, text, NULL);
+}
+
+// StorageCreateFn.
+static void create_reply(int errCode, StorageCtx *ctx, const char *errMsg, void *userData) {
+    Resp *r = (Resp *)userData;
+    if (!r || errCode == NIMFFI_RET_STALE_WARN) return;
+    if (!resp_complete(r, errCode == RET_OK ? RET_OK : RET_ERR, errCode == RET_OK ? "" : (errMsg ? errMsg : "create failed"), ctx)) {
+        // the caller gave up: a context nobody will use must not leak a node
+        if (errCode == RET_OK && ctx) storage_ctx_destroy(ctx);
+    }
 }
 
 // Block until the terminal callback fires or the timeout elapses.
@@ -97,18 +113,15 @@ static void resp_wait_ms(Resp *r, long ms) {
     }
     pthread_mutex_unlock(&r->mutex);
 }
-static void resp_wait(Resp *r) { resp_wait_ms(r, RESP_TIMEOUT_MS); }
 
-// Build a {"ok":bool,...} JSON jstring from a finished Resp. On ok, puts msg under "msg"; on error,
-// under "err". JSON-escapes the payload defensively (Codex msgs can contain quotes/newlines).
+// {"ok":bool,...} JSON with the payload escaped (messages can hold quotes and newlines).
 static jstring resp_to_json(JNIEnv *env, Resp *r) {
     const char *payload = r && r->msg ? r->msg : "";
     int ok = r && r->ret == RET_OK;
     size_t plen = strlen(payload);
     if (plen > (SIZE_MAX - 32) / 2) return (*env)->NewStringUTF(env, OOM_JSON);   // overflow guard (BP-16)
-    // worst case: every char escaped (2x) + fixed envelope
     char *buf = (char *)malloc(plen * 2 + 32);
-    if (!buf) return (*env)->NewStringUTF(env, "{\"ok\":false,\"err\":\"oom\"}");
+    if (!buf) return (*env)->NewStringUTF(env, OOM_JSON);
     size_t o = 0;
     const char *key = ok ? "\"ok\":true,\"msg\":\"" : "\"ok\":false,\"err\":\"";
     buf[o++] = '{';
@@ -128,11 +141,17 @@ static jstring resp_to_json(JNIEnv *env, Resp *r) {
     return js;
 }
 
-// Turn a waited-on Resp into the JSON result and release it. If the terminal callback has not
-// fired (timed out), libstorage still holds the pointer and will call back later: mark it
-// abandoned so storage_cb frees it then, instead of freeing it here (that was a use-after-free).
-static jstring resp_finish(JNIEnv *env, Resp *r) {
+// Wait (if the call was accepted) and turn the Resp into JSON. A timed-out Resp stays alive for the
+// late callback, which frees it (resp_complete).
+static jstring call_finish(JNIEnv *env, Resp *r, int accepted, long timeoutMs) {
+    if (accepted == RET_OK) resp_wait_ms(r, timeoutMs);
     pthread_mutex_lock(&r->mutex);
+    if (accepted != RET_OK && !r->done) {
+        // Not accepted: the binding has already called back with the error (README "Call model"),
+        // or it never will; either way nothing is pending.
+        r->ret = RET_ERR; r->done = 1;
+        if (!r->msg) r->msg = strdup("call not accepted");
+    }
     if (!r->done) {
         r->abandoned = 1;
         pthread_mutex_unlock(&r->mutex);
@@ -144,13 +163,13 @@ static jstring resp_finish(JNIEnv *env, Resp *r) {
     return js;
 }
 
-// ── JNI exports (names match xyz.vpavlin.scalastorage.LogosStorageModule external funs) ──
+#define CTX(c) ((const StorageCtx *)(intptr_t)(c))
 
+// ── JNI exports ──
+
+// v0.6 (nim-ffi) initialises the Nim runtime itself on the first storage_ctx_create.
 JNIEXPORT void JNICALL
-JNIFN(storageSetup)(JNIEnv *env, jobject thiz) {
-    (void)env; (void)thiz;
-    libstorageNimMain();
-}
+JNIFN(storageSetup)(JNIEnv *env, jobject thiz) { (void)env; (void)thiz; }
 
 JNIEXPORT jlong JNICALL
 JNIFN(storageNew)(JNIEnv *env, jobject thiz, jstring cfgJson) {
@@ -159,114 +178,93 @@ JNIFN(storageNew)(JNIEnv *env, jobject thiz, jstring cfgJson) {
     if (!cfg) return 0L;
     Resp *r = resp_alloc();
     if (!r) { (*env)->ReleaseStringUTFChars(env, cfgJson, cfg); return 0L; }
-    void *ctx = storage_new(cfg, (StorageCallback)storage_cb, r);
+    int accepted = storage_ctx_create(cfg, create_reply, r);
     (*env)->ReleaseStringUTFChars(env, cfgJson, cfg);
-    if (ctx) resp_wait(r);  // storage_new signals readiness via the callback
+    if (accepted == RET_OK) resp_wait_ms(r, RESP_TIMEOUT_MS);
     pthread_mutex_lock(&r->mutex);
-    int ok = ctx && r->done && r->ret == RET_OK;
-    int pending = ctx && !r->done;
-    if (pending) r->abandoned = 1;   // the callback will still come: it frees r
+    StorageCtx *ctx = (r->done && r->ret == RET_OK) ? r->ctx : NULL;
+    int pending = accepted == RET_OK && !r->done;
+    if (pending) r->abandoned = 1;   // the callback will still come: it frees r and the context
     pthread_mutex_unlock(&r->mutex);
     if (!pending) resp_free(r);
-    return ok ? (jlong)(intptr_t)ctx : 0L;
+    return (jlong)(intptr_t)ctx;
 }
 
 JNIEXPORT jstring JNICALL
 JNIFN(storageVersion)(JNIEnv *env, jobject thiz, jlong ctx) {
-    (void)thiz;
-    char *v = storage_version((void *)(intptr_t)ctx);
-    jstring js = (*env)->NewStringUTF(env, v ? v : "");
-    if (v) free(v);
-    return js;
+    (void)thiz; (void)ctx;
+    const char *v = storage_version();   // thread-local buffer: copy it now
+    return (*env)->NewStringUTF(env, v ? v : "");
 }
 
-// Finish a call: wait (if accepted) and turn the Resp into JSON. Allocation failures are checked by
-// every caller first (audit BP-16).
-static jstring call_finish(JNIEnv *env, Resp *r, int accepted, long timeoutMs) {
-    if (accepted == RET_OK) resp_wait_ms(r, timeoutMs);
-    else { r->ret = RET_ERR; r->done = 1; if (!r->msg) r->msg = strdup("call not accepted"); }
-    return resp_finish(env, r);   // frees r, or marks it abandoned for the late callback
-}
-
-// Generic async-call-with-no-arg wrapper (start/stop/close/spr/debug).
-#define DEFINE_CTX_CALL(NAME, FFI)                                                               \
+#define DEFINE_CTX_CALL(NAME, FFI, TIMEOUT)                                                      \
 JNIEXPORT jstring JNICALL                                                                        \
-JNIFN(NAME)(JNIEnv *env, jobject thiz, jlong ctx) {  \
+JNIFN(NAME)(JNIEnv *env, jobject thiz, jlong ctx) {                                              \
     (void)thiz;                                                                                  \
     Resp *r = resp_alloc();                                                                      \
     if (!r) return (*env)->NewStringUTF(env, OOM_JSON);                                          \
-    int accepted = FFI((void *)(intptr_t)ctx, (StorageCallback)storage_cb, r);                   \
-    return call_finish(env, r, accepted, RESP_TIMEOUT_MS);                                       \
+    int accepted = FFI(CTX(ctx), str_reply, r);                                                  \
+    return call_finish(env, r, accepted, TIMEOUT);                                               \
 }
-DEFINE_CTX_CALL(storageStart, storage_start)
-DEFINE_CTX_CALL(storageStop,  storage_stop)
-DEFINE_CTX_CALL(storageClose, storage_close)
-DEFINE_CTX_CALL(storageSpr,   storage_spr)
-DEFINE_CTX_CALL(storageDebug, storage_debug)
+DEFINE_CTX_CALL(storageStart, storage_ctx_start, RESP_TIMEOUT_MS)
+DEFINE_CTX_CALL(storageStop,  storage_ctx_stop,  RESP_TIMEOUT_MS)
+DEFINE_CTX_CALL(storageSpr,   storage_ctx_spr,   SHORT_TIMEOUT_MS)
+DEFINE_CTX_CALL(storageDebug, storage_ctx_debug, SHORT_TIMEOUT_MS)
+// Close every peer connection (after a network change the old ones look open until TCP gives up).
+DEFINE_CTX_CALL(storageDisconnectAll, storage_ctx_disconnect_all, SHORT_TIMEOUT_MS)
 
+// v0.6 has no separate close: storage_ctx_destroy closes the node. Kept so callers need no change.
+JNIEXPORT jstring JNICALL
+JNIFN(storageClose)(JNIEnv *env, jobject thiz, jlong ctx) {
+    (void)thiz; (void)ctx;
+    return (*env)->NewStringUTF(env, "{\"ok\":true,\"msg\":\"\"}");
+}
+
+// Synchronous: when it returns RET_OK no callback fires again. Call after storageStop's reply.
 JNIEXPORT jstring JNICALL
 JNIFN(storageDestroy)(JNIEnv *env, jobject thiz, jlong ctx) {
     (void)thiz;
-    int ret = storage_destroy((void *)(intptr_t)ctx);  // synchronous
+    int ret = storage_ctx_destroy((StorageCtx *)(intptr_t)ctx);
     return (*env)->NewStringUTF(env, ret == RET_OK ? "{\"ok\":true,\"msg\":\"\"}"
                                                    : "{\"ok\":false,\"err\":\"destroy failed\"}");
 }
 
-// Generic async-call-with-one-cid wrapper (exists/cancel/delete), with its own timeout.
 #define DEFINE_CID_CALL(NAME, FFI, TIMEOUT)                                                      \
 JNIEXPORT jstring JNICALL                                                                        \
-JNIFN(NAME)(JNIEnv *env, jobject thiz, jlong ctx,    \
-                                                        jstring cidStr) {                        \
+JNIFN(NAME)(JNIEnv *env, jobject thiz, jlong ctx, jstring cidStr) {                              \
     (void)thiz;                                                                                  \
     const char *cid = (*env)->GetStringUTFChars(env, cidStr, NULL);                              \
     if (!cid) return (*env)->NewStringUTF(env, OOM_JSON);                                        \
     Resp *r = resp_alloc();                                                                      \
     if (!r) { (*env)->ReleaseStringUTFChars(env, cidStr, cid); return (*env)->NewStringUTF(env, OOM_JSON); } \
-    int accepted = FFI((void *)(intptr_t)ctx, cid, (StorageCallback)storage_cb, r);              \
+    int accepted = FFI(CTX(ctx), cid, str_reply, r);                                             \
     (*env)->ReleaseStringUTFChars(env, cidStr, cid);                                             \
     return call_finish(env, r, accepted, TIMEOUT);                                               \
 }
-DEFINE_CID_CALL(storageExists, storage_exists, SHORT_TIMEOUT_MS)
-// Cancel a running download of `cid` (its download_stream then returns with an error), and drop a
-// CID's blocks from the local store (a cancelled download's partial blocks).
-DEFINE_CID_CALL(storageDownloadCancel, storage_download_cancel, SHORT_TIMEOUT_MS)
-DEFINE_CID_CALL(storageDelete, storage_delete, SHORT_TIMEOUT_MS)
-// Close every peer connection (after a network change the old ones look open until TCP gives up).
-JNIEXPORT jstring JNICALL
-JNIFN(storageDisconnectAll)(JNIEnv *env, jobject thiz, jlong ctx) {
-    (void)thiz;
-    Resp *r = resp_alloc();
-    if (!r) return (*env)->NewStringUTF(env, OOM_JSON);
-    int accepted = storage_disconnect_all((void *)(intptr_t)ctx, (StorageCallback)storage_cb, r);
-    return call_finish(env, r, accepted, SHORT_TIMEOUT_MS);
-}
-// fetch (libstorage >= PR #1540): isPrivate=false, advertise=false — a fetch-only client neither
-// hides from nor advertises to the DHT.
-JNIEXPORT jstring JNICALL
-JNIFN(storageFetch)(JNIEnv *env, jobject thiz, jlong ctx, jstring cidStr) {
-    (void)thiz;
-    const char *cid = (*env)->GetStringUTFChars(env, cidStr, NULL);
-    if (!cid) return (*env)->NewStringUTF(env, OOM_JSON);
-    Resp *r = resp_alloc();
-    if (!r) { (*env)->ReleaseStringUTFChars(env, cidStr, cid); return (*env)->NewStringUTF(env, OOM_JSON); }
-    int accepted = storage_fetch((void *)(intptr_t)ctx, cid, false, false, (StorageCallback)storage_cb, r);
-    (*env)->ReleaseStringUTFChars(env, cidStr, cid);
-    return call_finish(env, r, accepted, RESP_TIMEOUT_MS);
-}
+DEFINE_CID_CALL(storageExists, storage_ctx_exists, SHORT_TIMEOUT_MS)
+// Cancel a running download of `cid` (its stream then returns with an error, and the network
+// download stops), and drop a CID's blocks from the local store.
+DEFINE_CID_CALL(storageDownloadCancel, storage_ctx_download_cancel, SHORT_TIMEOUT_MS)
+DEFINE_CID_CALL(storageDelete, storage_ctx_delete, SHORT_TIMEOUT_MS)
 
-// Just the manifest (treeCid, datasetSize, …), without fetching any data block: Backpack checks the
-// size before it lets a download start (audit R-5).
-JNIEXPORT jstring JNICALL
-JNIFN(storageDownloadManifest)(JNIEnv *env, jobject thiz, jlong ctx, jstring cidStr) {
-    (void)thiz;
-    const char *cid = (*env)->GetStringUTFChars(env, cidStr, NULL);
-    if (!cid) return (*env)->NewStringUTF(env, OOM_JSON);
-    Resp *r = resp_alloc();
-    if (!r) { (*env)->ReleaseStringUTFChars(env, cidStr, cid); return (*env)->NewStringUTF(env, OOM_JSON); }
-    int accepted = storage_download_manifest((void *)(intptr_t)ctx, cid, false, false, (StorageCallback)storage_cb, r);
-    (*env)->ReleaseStringUTFChars(env, cidStr, cid);
-    return call_finish(env, r, accepted, 120000);
+// fetch: isPrivate=false, advertise=false — a fetch-only client neither hides behind Mix nor
+// advertises to the DHT.
+#define DEFINE_FETCH_CALL(NAME, FFI, TIMEOUT)                                                    \
+JNIEXPORT jstring JNICALL                                                                        \
+JNIFN(NAME)(JNIEnv *env, jobject thiz, jlong ctx, jstring cidStr) {                              \
+    (void)thiz;                                                                                  \
+    const char *cid = (*env)->GetStringUTFChars(env, cidStr, NULL);                              \
+    if (!cid) return (*env)->NewStringUTF(env, OOM_JSON);                                        \
+    Resp *r = resp_alloc();                                                                      \
+    if (!r) { (*env)->ReleaseStringUTFChars(env, cidStr, cid); return (*env)->NewStringUTF(env, OOM_JSON); } \
+    int accepted = FFI(CTX(ctx), cid, false, false, str_reply, r);                               \
+    (*env)->ReleaseStringUTFChars(env, cidStr, cid);                                             \
+    return call_finish(env, r, accepted, TIMEOUT);                                               \
 }
+DEFINE_FETCH_CALL(storageFetch, storage_ctx_fetch, RESP_TIMEOUT_MS)
+// Just the manifest (treeCid, datasetSize, …) without any data block: the caller checks the size
+// before it lets a download start (audit R-5).
+DEFINE_FETCH_CALL(storageDownloadManifest, storage_ctx_download_manifest, 120000)
 
 JNIEXPORT jstring JNICALL
 JNIFN(storageDownloadInit)(JNIEnv *env, jobject thiz,
@@ -276,18 +274,17 @@ JNIFN(storageDownloadInit)(JNIEnv *env, jobject thiz,
     if (!cid) return (*env)->NewStringUTF(env, OOM_JSON);
     Resp *r = resp_alloc();
     if (!r) { (*env)->ReleaseStringUTFChars(env, cidStr, cid); return (*env)->NewStringUTF(env, OOM_JSON); }
-    int accepted = storage_download_init((void *)(intptr_t)ctx, cid, (size_t)chunkSize,
-                                         local ? true : false, false /* isPrivate */, false /* advertise */,
-                                         (StorageCallback)storage_cb, r);
+    int accepted = storage_ctx_download_init(CTX(ctx), cid, (uint64_t)chunkSize, local ? true : false,
+                                             false /* isPrivate */, false /* advertise */, str_reply, r);
     (*env)->ReleaseStringUTFChars(env, cidStr, cid);
     return call_finish(env, r, accepted, RESP_TIMEOUT_MS);
 }
 
-// Download a CID straight to a file on disk — the BlobBackend.get path (JS then reads the file).
+// Download a CID straight to a file on disk (the session made by download_init carries local/private).
 JNIEXPORT jstring JNICALL
 JNIFN(storageDownloadStream)(JNIEnv *env, jobject thiz,
         jlong ctx, jstring cidStr, jlong chunkSize, jboolean local, jstring filePathStr) {
-    (void)thiz; (void)local;   // >= PR #1540: the session made by download_init carries local/private
+    (void)thiz; (void)local;
     const char *cid = (*env)->GetStringUTFChars(env, cidStr, NULL);
     if (!cid) return (*env)->NewStringUTF(env, OOM_JSON);
     const char *path = (*env)->GetStringUTFChars(env, filePathStr, NULL);
@@ -297,15 +294,13 @@ JNIFN(storageDownloadStream)(JNIEnv *env, jobject thiz,
         (*env)->ReleaseStringUTFChars(env, cidStr, cid); (*env)->ReleaseStringUTFChars(env, filePathStr, path);
         return (*env)->NewStringUTF(env, OOM_JSON);
     }
-    int accepted = storage_download_stream((void *)(intptr_t)ctx, cid, (size_t)chunkSize,
-                                           path, (StorageCallback)storage_cb, r);
+    int accepted = storage_ctx_download_stream(CTX(ctx), cid, (uint64_t)chunkSize, path, str_reply, r);
     (*env)->ReleaseStringUTFChars(env, cidStr, cid);
     (*env)->ReleaseStringUTFChars(env, filePathStr, path);
     return call_finish(env, r, accepted, RESP_TIMEOUT_MS);
 }
 
-// Connect to a peer (bootstrap / a desktop Codex node) by peerId + multiaddrs. At most 8 addresses;
-// a 30 s wait (audit BP-12/16).
+// Connect to a peer by peerId + multiaddrs. At most 8 addresses; a 30 s wait (audit BP-12/16).
 #define MAX_ADDRS 8
 JNIEXPORT jstring JNICALL
 JNIFN(storageConnect)(JNIEnv *env, jobject thiz,
@@ -329,8 +324,8 @@ JNIFN(storageConnect)(JNIEnv *env, jobject thiz,
     Resp *r = resp_alloc();
     if (!r) result = (*env)->NewStringUTF(env, OOM_JSON);
     else {
-        int accepted = storage_connect((void *)(intptr_t)ctx, peerId, caddrs, (size_t)got,
-                                       (StorageCallback)storage_cb, r);
+        StorageSeq_Str list = { caddrs, (size_t)got };
+        int accepted = storage_ctx_connect(CTX(ctx), peerId, &list, str_reply, r);
         result = call_finish(env, r, accepted, SHORT_TIMEOUT_MS);
     }
     for (jsize i = 0; i < got; i++) {
