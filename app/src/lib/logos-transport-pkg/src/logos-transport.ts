@@ -6,6 +6,7 @@
 // Swapping RealNode for a device-wide shared-delivery service later is the only change.
 // The proven bring-up (join-before-settle), the listener, storeSync and the double-base64
 // send were moved into RealNode VERBATIM — see real-node.ts. This file is the public shim.
+import { NativeModules } from "react-native";
 import { Receivers } from "./receivers";
 import { fromByteArray, toByteArray } from "base64-js";
 import { sha256 as sha256hash } from "@noble/hashes/sha2.js";
@@ -548,7 +549,8 @@ export { setTopicMode, isRelayTopic } from "./relay-topics";
 // {installed:false} where the plugin isn't present or wasn't installed.
 export async function rlnStats(): Promise<any> {
   const LM = (NativeModules as any).LogosMessaging;
-  if (!LM || typeof LM.rlnStats !== "function") return { installed: false };
+  if (!LM) return { installed: false, why: "no LogosMessaging native module" };
+  if (typeof LM.rlnStats !== "function") return { installed: false, why: `rlnStats not exported (module has: ${Object.keys(LM).filter((k) => /rln/i.test(k)).join(",") || "no rln methods"})` };
   let raw = "";
   try { raw = String(await LM.rlnStats()); return JSON.parse(raw); }
   catch (e: any) { return { installed: false, unreadable: (raw || String(e?.message ?? e)).slice(0, 400) }; }

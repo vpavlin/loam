@@ -285,7 +285,7 @@ static const LogosDeliveryRlnPlugin kPlugin = { cbMembershipState, cbEpochQuota,
 
 // Install the plugin. MUST run before wakuNew (the library picks RLN at node creation). `dir` = the
 // app's private files dir. Returns a status JSON.
-JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_rlnInstall(JNIEnv *env, jobject thiz, jstring jdir) {
+JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_nativeRlnInstall(JNIEnv *env, jobject thiz, jstring jdir) {
   (void)thiz;
   pthread_mutex_lock(&g_mu);
   if (g_installed) { pthread_mutex_unlock(&g_mu); return (*env)->NewStringUTF(env, "{\"ok\":true,\"already\":true}"); }
@@ -323,12 +323,12 @@ JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_rlnInsta
 static int cmpd(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 
 // Stats for the copyable Loam stats / the RLN card.
-JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_rlnStats(JNIEnv *env, jobject thiz) {
+JNIEXPORT jstring JNICALL Java_com_receiverandroid_LogosMessagingModule_nativeRlnStats(JNIEnv *env, jobject thiz) {
   (void)thiz;
   static double s[RING];
   char buf[1024];
   pthread_mutex_lock(&g_mu);
-  if (!g_installed) { pthread_mutex_unlock(&g_mu); return (*env)->NewStringUTF(env, "{\"installed\":false}"); }
+  if (!g_installed) { pthread_mutex_unlock(&g_mu); return (*env)->NewStringUTF(env, g_dir[0] ? "{\"installed\":false,\"why\":\"rlnInstall ran but set_plugin refused\"}" : "{\"installed\":false,\"why\":\"rlnInstall never ran in this process\"}"); }
   int n = g_proofs < RING ? (int)g_proofs : RING;
   memcpy(s, g_ms, sizeof(double) * n);
   uint64_t epochNow = (uint64_t)(nowMs() / 1000) / EPOCH_SEC;

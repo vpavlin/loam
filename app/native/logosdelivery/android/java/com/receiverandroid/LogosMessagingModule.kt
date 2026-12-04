@@ -113,8 +113,8 @@ class LogosMessagingModule(reactContext: ReactApplicationContext) : ReactContext
 
   external fun wakuSetup()
   // RLN (loam_rln.c): install the plugin BEFORE wakuNew; stats for the copyable Loam stats.
-  external fun rlnInstall(dir: String): String
-  external fun rlnStats(): String
+  external fun nativeRlnInstall(dir: String): String
+  external fun nativeRlnStats(): String
   external fun wakuNew(configJson: String): WakuPtr
   external fun wakuStart(ctx: Long): WakuResult
   external fun wakuVersion(ctx: Long): WakuResult
@@ -177,7 +177,7 @@ class LogosMessagingModule(reactContext: ReactApplicationContext) : ReactContext
     try {
       ensureLibsLoaded()
       val dir = java.io.File(reactApplicationContext.filesDir, "rln").apply { mkdirs() }
-      promise.resolve(rlnInstall(dir.absolutePath))
+      promise.resolve(nativeRlnInstall(dir.absolutePath))
     } catch (t: Throwable) {
       promise.reject("rln", "RLN plugin unavailable: ${t.message}")
     }
@@ -185,7 +185,8 @@ class LogosMessagingModule(reactContext: ReactApplicationContext) : ReactContext
 
   @ReactMethod
   fun rlnStats(promise: Promise) {
-    try { promise.resolve(if (libsLoaded) rlnStats() else "{\"installed\":false}") } catch (t: Throwable) { promise.resolve("{\"installed\":false}") }
+    try { promise.resolve(if (libsLoaded) nativeRlnStats() else "{\"installed\":false,\"why\":\"native libraries not loaded\"}") }
+    catch (t: Throwable) { promise.resolve(org.json.JSONObject().put("installed", false).put("why", "rlnStats threw: $t").toString()) }
   }
 
   @ReactMethod
